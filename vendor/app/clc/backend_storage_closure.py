@@ -456,7 +456,21 @@ class PersistentClosure:
       or value['receipt_state_changed'] is not False or type(value['original_owner_ended']) is not bool
       or type(value['lease_hex']) is not str or len(value['lease_hex'])>32768):refuse('revocation_shape')
   lease=bytes.fromhex(value['lease_hex']);l=json.loads(lease)
-  validate_lease(lease,self.witness.boot(),l['active_release'])
+  current_boot=self.witness.boot()
+  if current_boot!=l['boot_id']:
+   released_raw=self._read("projects-storage-long-released.json")
+   settled=json.loads(self._read("projects-storage-long-settled.json"))
+   released=json.loads(released_raw)
+   expected={"schema":1,"kind":value["kind"],"request_id":l["request_id"],
+             "generation":l["generation"],"boot_id":l["boot_id"],"plan_sha256":l["plan_sha256"],
+             "lease_sha256":sha(lease),"revocation_sha256":sha(raw),
+             "execution_authorized":False,"receipt_state_changed":False}
+   if (self._read("projects-storage-long-original.json")!=lease
+       or settled!={"schema":1,"lease_sha256":sha(lease),"released_sha256":sha(released_raw)}
+       or released!={"schema":1,"state":"revoked-before-hold","lease_sha256":sha(lease),"proof":expected}):
+    refuse("previous_boot_revocation_not_settled")
+   # Authenticate the historical denial only. Execution paths still check the live boot.
+  validate_lease(lease,l['boot_id'],l['active_release'])
   if sha(lease)!=value['lease_sha256'] or self.witness.lease()!=lease:refuse('revocation_lease_changed')
   r=value['revoker']
   if (type(r) is not dict or set(r)!={'owner_pid','owner_start','descriptors'}

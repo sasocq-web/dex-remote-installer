@@ -25,6 +25,8 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from fastapi import Query, FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -38,6 +40,7 @@ from .build_lifecycle import BUILD_TOOL_SPEC, BuildLifecycle, migrate_build_tool
 from .browser_credentials import BrowserCredentialVault, BrowserCredentialVaultError, canonical_secure_origin
 from .publication_lifecycle import PUBLICATION_TOOL_SPEC, PublicationLifecycle, migrate_publication_tools
 from .service_browser_lifecycle import SERVICE_BROWSER_TOOL_SPEC, ServiceBrowserLifecycle
+from . import rdp_profile_credentials as rdp_credentials
 from .project_lifecycle import PROJECT_TOOL_SPEC, ProjectLifecycle, migrate_project_tools
 from .native_projects import NativeProjects
 from .system_request_lifecycle import SYSTEM_REQUEST_TOOL_SPEC, SystemRequestLifecycle
@@ -47,6 +50,7 @@ from .feedback_source_lifecycle import SOURCE_TOOL_SPEC, SourceLifecycle
 from .dynamic_tool_migration import migrate_rollout_tools
 from .async_questions import AsyncQuestions
 from .codex_bridge import CodexBridge, CodexRPCError
+from .composer_predictions import ComposerPredictions
 from .conversation_search import (
     broken_generated_title,
     classify_search_document,
@@ -60,6 +64,11 @@ from .cloud_sync import CloudSyncManager
 from .config import Settings, get_settings, load_settings, persist_settings
 from .deferred_catalog import DeferredCatalogQueries
 from .conversation_approvals import ConversationApprovalRules
+from .backup_approval import (
+    ApprovalError, BackupApproval, ORIGIN as BACKUP_APPROVAL_ORIGIN, PLAN as BACKUP_APPROVAL_PLAN,
+    PERMIT as BACKUP_APPROVAL_PERMIT, RECEIPT as BACKUP_APPROVAL_RECEIPT,
+    validate_plan as validate_backup_cleanup_plan,
+)
 from .control_plane import ControlPlaneError, request as control_request, async_request as control_request_async, async_status as control_plane_status_async
 from .events import EventHub
 from .update_verifier import UpdateVerifier, gate_closed as update_safety_gate_closed, release_id as update_safety_release
@@ -199,9 +208,21 @@ events.add_critical_observer(_observe_approval_lifecycle)
 browser_credential_vault = BrowserCredentialVault(
     settings.resolved_config_dir / "browser-credentials.cred"
 )
+rdp_credential_vault = BrowserCredentialVault(
+    settings.resolved_config_dir / "rdp-profile-credentials.cred"
+)
 
 
 async def _handle_codex_server_request(workspace: str, message: dict[str, Any]) -> dict[str, Any] | None:
+    params = message.get("params") or {}
+    if message.get("method") == "item/tool/call" and params.get("tool") == "rdp_profile_credentials":
+        try:
+            data = await _rdp_profile_credential_tool(workspace, params.get("threadId"), params.get("arguments"))
+            return {"success": True, "contentItems": [{"type": "inputText", "text": json.dumps(data, ensure_ascii=False)}]}
+        except ValueError as error:
+            return {"success": False, "contentItems": [{"type": "inputText", "text": str(error)}]}
+        except Exception:
+            return {"success": False, "contentItems": [{"type": "inputText", "text": "Cadastro protegido indisponível."}]}
     result = await system_request_lifecycle.handle_server_request(workspace, message)
     if result is not None:
         return result
@@ -2368,7 +2389,8 @@ def _browser_credential_request_event(record: Dict[str, Any]) -> Dict[str, Any]:
                 ),
                 "requestedSchema": record["schema"],
                 "rememberAvailable": bool(record.get("remember_available", False)),
-                "previewUrl": "" if record.get("service_session_id") else (
+                "rdpProfileCredential": record.get("kind") == "rdp_profile",
+                "previewUrl": "" if record.get("service_session_id") or record.get("kind") == "rdp_profile" else (
                     "/api/remote-desktop/browser-preview?thread_id="
                     f"{urllib.parse.quote(record['thread_id'], safe='')}"
                 ),
@@ -2653,7 +2675,7 @@ async def _thread_start_canary() -> str:
             "approvalPolicy": _thread_approval_policy(project),
             "sandbox": "danger-full-access",
             "serviceName": "codex_linux_control_system_canary",
-            "dynamicTools": [AUTOMATION_TOOL_SPEC, ANDROID_TOOL_SPEC, SOURCE_TOOL_SPEC, LAB_TOOL_SPEC, BUILD_TOOL_SPEC, PUBLICATION_TOOL_SPEC, PROJECT_TOOL_SPEC, SYSTEM_REQUEST_TOOL_SPEC, SERVICE_BROWSER_TOOL_SPEC],
+            "dynamicTools": [AUTOMATION_TOOL_SPEC, ANDROID_TOOL_SPEC, SOURCE_TOOL_SPEC, LAB_TOOL_SPEC, BUILD_TOOL_SPEC, PUBLICATION_TOOL_SPEC, PROJECT_TOOL_SPEC, SYSTEM_REQUEST_TOOL_SPEC, SERVICE_BROWSER_TOOL_SPEC, rdp_credentials.RDP_PROFILE_TOOL_SPEC],
         },
         target=system_bridge,
     )
@@ -2919,6 +2941,13 @@ def _content_security_policy(path: str) -> str:
     )
 
 
+@app.exception_handler(RequestValidationError)
+async def redact_protected_form_validation(request: Request, exc: RequestValidationError) -> Response:
+    if request.url.path == "/api/browser-credentials/respond":
+        return JSONResponse(status_code=422, content={"detail": "Resposta inválida para o formulário protegido."})
+    return await request_validation_exception_handler(request, exc)
+
+
 @app.exception_handler(ValueError)
 async def value_error_handler(_: Request, exc: ValueError) -> JSONResponse:
     return JSONResponse(status_code=400, content={"detail": str(exc)})
@@ -3004,6 +3033,38 @@ def _fallback_browser_credential_route(
         thread_id,
     )
     return route
+
+
+async def _rdp_profile_credential_tool(workspace, thread_id, arguments):
+    operation, profile = rdp_credentials.validate_request(workspace, thread_id, arguments)
+    if operation == "status":
+        saved = await asyncio.to_thread(rdp_credentials.registered, rdp_credential_vault, profile)
+        return {"profile": profile, "registered": saved}
+    now = time.monotonic()
+    for record in _browser_credential_requests.values():
+        if record.get("rdp_profile") != profile or record["status"] not in {"waiting", "sending"}:
+            continue
+        if record["status"] == "waiting" and now >= record["expires_at"]:
+            continue
+        if (record["workspace"], record["thread_id"]) != (workspace, thread_id):
+            raise ValueError("Há um cadastro deste perfil em outra conversa.")
+        return {"profile": profile, "status": record["status"], "request_id": record["request_token"]}
+    token = uuid.uuid4().hex
+    schema = _browser_credential_schema(["password"])
+    schema["properties"]["password"] = {
+        "type": "string", "title": "Senha do perfil", "maxLength": rdp_credentials.PASSWORD_LIMIT,
+    }
+    record = {
+        "kind": "rdp_profile", "rdp_profile": profile,
+        "workspace": workspace, "thread_id": thread_id, "request_token": token,
+        "site": f"PC remoto LG · {rdp_credentials.PROFILES[profile][0]}",
+        "purpose": "Cadastrar a senha do perfil no cofre do Dex",
+        "fields": ["password"], "schema": schema, "status": "waiting",
+        "expires_at": now + 180, "last_published": now,
+    }
+    _browser_credential_requests[token] = record
+    await events.publish(_browser_credential_request_event(record))
+    return {"profile": profile, "status": "waiting", "request_id": token}
 
 
 async def _register_service_otp_request(workspace, thread, probe):
@@ -3284,7 +3345,7 @@ async def browser_credentials_user_response(
     request: Request,
     payload: BrowserCredentialUserResponse,
 ) -> Dict[str, Any]:
-    _session(request, mutate=True)
+    operator = _session(request, mutate=True)
     record = _browser_credential_requests.get(payload.request_id)
     if not record or record.get("status") != "waiting":
         raise HTTPException(status_code=409, detail="este formulário protegido não está mais aguardando resposta")
@@ -3295,6 +3356,36 @@ async def browser_credentials_user_response(
     action = str(payload.result.get("action") or "")
     if action not in {"accept", "cancel"}:
         raise HTTPException(status_code=400, detail="resposta inválida para o formulário protegido")
+    if record.get("kind") == "rdp_profile":
+        if (not settings.setup_completed or not operator.device_id or
+                request.headers.get("origin") != rdp_credentials.ORIGIN):
+            raise HTTPException(status_code=403, detail="Abra o endereço público do Dex em um navegador pareado.")
+        record["status"] = "sending"
+        record["consume_by"] = time.monotonic() + 90
+        supplied = payload.result.pop("content", None)
+        try:
+            if action == "cancel":
+                return {"ok": True, "saved": False}
+            if not isinstance(supplied, dict) or set(supplied) != {"password"}:
+                raise HTTPException(status_code=400, detail="Informe a senha no formulário protegido.")
+            try:
+                saved = await asyncio.to_thread(
+                    rdp_credentials.store_password, rdp_credential_vault, record["rdp_profile"], supplied.pop("password"),
+                )
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Senha inválida para cadastro.") from None
+            except (BrowserCredentialVaultError, OSError):
+                raise HTTPException(status_code=503, detail="O cofre do perfil não pôde salvar a senha.") from None
+            if not saved:
+                raise HTTPException(status_code=503, detail="O cofre recusou o cadastro.")
+            LOGGER.info("Senha de perfil RDP cadastrada: perfil=%s workspace=%s", record["rdp_profile"], record["workspace"])
+            return {"ok": True, "saved": True, "profile": record["rdp_profile"]}
+        finally:
+            if isinstance(supplied, dict):
+                supplied.clear()
+            record["status"] = "consumed"
+            _browser_credential_requests.pop(payload.request_id, None)
+            await _publish_browser_credential_resolution(record)
     content: Dict[str, str] | None = None
     saved = False
     if action == "accept":
@@ -4268,6 +4359,80 @@ async def backup_run_task_api(request: Request) -> Dict[str, Any]:
 
     task = await setup_tasks.start("backup-run", "Backup do servidor", worker)
     return {"task": task.as_dict()}
+
+
+backup_approval = BackupApproval(settings.resolved_config_file.with_name("backup-approval.sqlite3"))
+
+
+async def _backup_cleanup_file(path, *, optional=False):
+    response = await control_request_async(
+        "host-admin", {"operation": "read-file", "path": path, "max_bytes": 16000},
+        socket_path=settings.control_broker_socket, timeout=12,
+    )
+    if optional and not response.get("ok"):
+        return None
+    result = _unpack_control(response)
+    if not isinstance(result, dict) or result.get("truncated") or not isinstance(result.get("content"), str):
+        raise ApprovalError("Arquivo de aprovação indisponível.", 409)
+    return json.loads(result["content"])
+
+
+@app.post("/api/control/backup-cleanup/approval")
+async def backup_cleanup_approval_api(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
+    operator = _operator_session(request, mutate=True)
+    if (not settings.setup_completed or not operator.device_id or
+            request.headers.get("origin") != BACKUP_APPROVAL_ORIGIN):
+        raise HTTPException(status_code=403, detail="Use o endereço público do Dex em um navegador pareado.")
+    operation = payload.get("operation")
+    if operation not in ("plan", "enroll-start", "enroll-finish", "approve-start", "approve-finish"):
+        raise HTTPException(status_code=400, detail="Operação de limpeza inválida.")
+    try:
+        plan = validate_backup_cleanup_plan(await _backup_cleanup_file(BACKUP_APPROVAL_PLAN))
+        if operation == "plan":
+            enrolled = bool(backup_approval.credential(operator))
+            permit = None if enrolled else await _backup_cleanup_file(BACKUP_APPROVAL_PERMIT, optional=True)
+            return {**plan, "enrolled": enrolled, "can_enroll": backup_approval.permits(permit, operator)}
+        if plan["hash"] != payload.get("hash"):
+            raise ApprovalError("O lote mudou. Abra a revisão novamente.", 409)
+        action, phase = operation.split("-")
+        if action == "approve" and payload.get("confirmation") != "CONFIRMAR":
+            raise ApprovalError("Digite CONFIRMAR na revisão do lote.")
+        permit = await _backup_cleanup_file(BACKUP_APPROVAL_PERMIT, optional=True) if action == "enroll" else None
+        if action == "enroll" and not backup_approval.permits(permit, operator):
+            raise ApprovalError("O cadastro inicial da chave ainda não foi liberado para este navegador.", 403)
+        if phase == "start":
+            return backup_approval.begin(operator, plan["hash"], enroll_permit=permit)
+        ticket, credential = payload.get("ticket"), payload.get("credential")
+        if not isinstance(ticket, str) or len(ticket) != 43 or not isinstance(credential, dict) or len(json.dumps(credential)) > 32768:
+            raise ApprovalError("Resposta da chave de acesso inválida.")
+        backup_approval.finish(operator, action, plan["hash"], ticket, credential, enroll_permit=permit)
+        if action == "approve":
+            receipt = {"at": time.time(), "operator_confirmed": True,
+                       "manifest_sha256": plan["hash"], "candidates": plan["ids"],
+                       "authentication": "dex-webauthn"}
+            response = await control_request_async(
+                "host-admin", {"operation": "write-file", "path": BACKUP_APPROVAL_RECEIPT,
+                "mode": "0600", "create_parent": False, "content": json.dumps(receipt), "confirm": True},
+                socket_path=settings.control_broker_socket, timeout=15,
+            )
+            _unpack_control(response)
+            try:
+                dispatch = await control_request_async(
+                    "host-admin", {"operation": "exec", "argv": ["/usr/bin/systemctl", "start", "--no-block",
+                    "sasocq-backup-quota-recovery.service"], "timeout": 10, "confirm": True},
+                    socket_path=settings.control_broker_socket, timeout=15,
+                )
+                result = _unpack_control(dispatch)
+                queued = isinstance(result, dict) and result.get("returncode") == 0
+            except ControlPlaneError:
+                queued = False
+            return {"ok": True, "hash": plan["hash"], "queued": queued}
+        return {"ok": True, "hash": plan["hash"]}
+    except ApprovalError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+    except (ControlPlaneError, json.JSONDecodeError) as exc:
+        LOGGER.warning("Falha ao acessar o plano de limpeza: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Plano da limpeza indisponível. Tente novamente.") from exc
 
 
 @app.post("/api/control/action")
@@ -7148,7 +7313,7 @@ async def create_thread(request: Request, payload: ThreadCreate) -> Dict[str, An
         "approvalPolicy": _thread_approval_policy(project),
         "sandbox": "danger-full-access" if project.kind == "system" else "workspace-write",
         "serviceName": "codex_linux_control_system" if project.kind == "system" else "codex_linux_control_projects",
-        "dynamicTools": [AUTOMATION_TOOL_SPEC, ANDROID_TOOL_SPEC, SOURCE_TOOL_SPEC, LAB_TOOL_SPEC, BUILD_TOOL_SPEC, PUBLICATION_TOOL_SPEC, PROJECT_TOOL_SPEC, SYSTEM_REQUEST_TOOL_SPEC, SERVICE_BROWSER_TOOL_SPEC],
+        "dynamicTools": [AUTOMATION_TOOL_SPEC, ANDROID_TOOL_SPEC, SOURCE_TOOL_SPEC, LAB_TOOL_SPEC, BUILD_TOOL_SPEC, PUBLICATION_TOOL_SPEC, PROJECT_TOOL_SPEC, SYSTEM_REQUEST_TOOL_SPEC, SERVICE_BROWSER_TOOL_SPEC, rdp_credentials.RDP_PROFILE_TOOL_SPEC],
     }
     if payload.model:
         params["model"] = payload.model
@@ -7202,6 +7367,7 @@ async def create_thread(request: Request, payload: ThreadCreate) -> Dict[str, An
             profile,
             payload.references,
             payload.collaboration_mode,
+            thread_settings=result,
         )
     return response
 
@@ -7307,6 +7473,28 @@ def _input_with_attachments(
     return inputs
 
 
+def _turn_collaboration_settings(
+    mode: Optional[str], model: Optional[str], effort: Optional[str], thread_settings: Dict[str, Any],
+) -> Dict[str, Any]:
+    # The native app-server retains the previous collaboration mode when omitted.
+    # Missing mode in existing Dex requests and queued messages means normal mode.
+    native_model = thread_settings.get("model")
+    effective_model = model or native_model
+    if not effective_model:
+        raise HTTPException(status_code=400, detail="Selecione um modelo para iniciar o turno")
+    effective_effort = effort
+    if effective_effort is None and effective_model == native_model:
+        effective_effort = thread_settings.get("reasoningEffort")
+    return {
+        "mode": mode or "default",
+        "settings": {
+            "model": effective_model,
+            "reasoning_effort": effective_effort,
+            "developer_instructions": None,
+        },
+    }
+
+
 async def _start_turn(
     thread_id: str,
     project: Project,
@@ -7319,7 +7507,10 @@ async def _start_turn(
     profile: ToolProfile,
     references: Optional[list[Dict[str, Any]]] = None,
     collaboration_mode: Optional[str] = None,
+    *,
+    thread_settings: Dict[str, Any],
 ) -> Dict[str, Any]:
+    collaboration = _turn_collaboration_settings(collaboration_mode, model, effort, thread_settings)
     workspace = _workspace_for_project(project)
     turn_key = (workspace, thread_id)
     reservation: Dict[str, Any] = {
@@ -7367,7 +7558,7 @@ async def _start_turn(
             + ", ".join(related_paths[1:])
             + ". Trate a primeira pasta como principal e preserve os limites entre repositórios."
         )
-    if collaboration_mode != "plan":
+    if collaboration["mode"] != "plan":
         operating_context += (
             "\nEm pedidos de execução, trabalhe até entregar e verificar o resultado pedido. "
             "Se uma etapa terminar e houver outra etapa autorizada e viável, execute-a neste turno. "
@@ -7394,6 +7585,7 @@ async def _start_turn(
         # Igual ao painel do Codex no Windows: transmite um resumo visível do
         # andamento sem expor a cadeia de pensamento privada do modelo.
         "summary": "detailed",
+        "collaborationMode": collaboration,
     }
     if model:
         params["model"] = model
@@ -7403,17 +7595,6 @@ async def _start_turn(
         params["serviceTier"] = service_tier
     if personality:
         params["personality"] = personality
-    if collaboration_mode == "plan":
-        if not model:
-            raise HTTPException(status_code=400, detail="Selecione um modelo antes de ativar o modo de planejamento")
-        params["collaborationMode"] = {
-            "mode": "plan",
-            "settings": {
-                "model": model,
-                "reasoning_effort": effort,
-                "developer_instructions": None,
-            },
-        }
     try:
         result = await _start_turn_with_gateway_retry(
             params,
@@ -7435,7 +7616,7 @@ async def _start_turn(
                 conversation_workspace["save_context"], thread_id, str(turn["id"]),
                 {"project_id": project.id, "cwd": project.path,
                  "model": model, "effort": effort, "service_tier": service_tier,
-                 "network_access": bool(network_access), "collaboration_mode": collaboration_mode,
+                 "network_access": bool(network_access), "collaboration_mode": collaboration["mode"],
                  "tools": profile.as_dict(),
                  "references": [{key: value for key, value in reference.items()
                                  if key in {"type", "id", "name", "path"}}
@@ -7502,7 +7683,7 @@ async def _run_automation(automation: Dict[str, Any]) -> str:
             "approvalPolicy": _thread_approval_policy(project),
             "sandbox": "danger-full-access" if project.kind == "system" else "workspace-write",
             "serviceName": "codex_linux_control_automations",
-            "dynamicTools": [AUTOMATION_TOOL_SPEC, ANDROID_TOOL_SPEC, SOURCE_TOOL_SPEC, LAB_TOOL_SPEC, BUILD_TOOL_SPEC, PUBLICATION_TOOL_SPEC, PROJECT_TOOL_SPEC, SYSTEM_REQUEST_TOOL_SPEC, SERVICE_BROWSER_TOOL_SPEC],
+            "dynamicTools": [AUTOMATION_TOOL_SPEC, ANDROID_TOOL_SPEC, SOURCE_TOOL_SPEC, LAB_TOOL_SPEC, BUILD_TOOL_SPEC, PUBLICATION_TOOL_SPEC, PROJECT_TOOL_SPEC, SYSTEM_REQUEST_TOOL_SPEC, SERVICE_BROWSER_TOOL_SPEC, rdp_credentials.RDP_PROFILE_TOOL_SPEC],
         }
         if automation.get("model"):
             params["model"] = automation["model"]
@@ -7531,7 +7712,7 @@ async def _run_automation(automation: Dict[str, Any]) -> str:
     workspace = _workspace_for_project(project)
     if (workspace, thread_id) in _active_turns:
         raise RuntimeError("a conversa de destino já possui uma execução ativa")
-    await _rpc("thread/resume", {"threadId": thread_id, "excludeTurns": True}, target=target)
+    thread_settings = await _rpc("thread/resume", {"threadId": thread_id, "excludeTurns": True}, target=target)
     profile = tool_profiles.effective(project.id, thread_id)
     if project.kind != "system":
         profile.desktop = False
@@ -7548,6 +7729,7 @@ async def _run_automation(automation: Dict[str, Any]) -> str:
         profile,
         [],
         None,
+        thread_settings=thread_settings,
     )
     return thread_id
 
@@ -7557,6 +7739,22 @@ async def resume_thread(request: Request, thread_id: str, project_id: Optional[s
     _session(request, mutate=True)
     target = _bridge_for_project(_project_or_404(project_id)) if project_id else _bridge_for_thread(thread_id)
     return await _rpc("thread/resume", {"threadId": thread_id, "excludeTurns": True}, target=target) or {"thread": {"id": thread_id}}
+
+
+composer_predictions = ComposerPredictions()
+
+
+@app.post("/api/threads/{thread_id}/composer-prediction")
+async def predict_next_message(request: Request, thread_id: str, project_id: str, turn_id: str) -> Dict[str, Any]:
+    _session(request, mutate=True)
+    project = _project_or_404(project_id)
+    target = _bridge_for_project(project)
+
+    def can_predict():
+        return not _rollout_gate_closed() and (target.label, thread_id) not in _active_turns
+
+    suggestion = await composer_predictions.suggest(target, thread_id, turn_id, can_predict) if can_predict() else None
+    return {"suggestion": suggestion}
 
 
 @app.post("/api/threads/{thread_id}/messages")
@@ -7587,7 +7785,7 @@ async def send_message(request: Request, thread_id: str, payload: MessageCreate)
             },
             target=target,
         )
-    await _rpc("thread/resume", {"threadId": thread_id, "excludeTurns": True}, target=target)
+    thread_settings = await _rpc("thread/resume", {"threadId": thread_id, "excludeTurns": True}, target=target)
     if payload.goal_mode:
         await _rpc(
             "thread/goal/set",
@@ -7606,6 +7804,7 @@ async def send_message(request: Request, thread_id: str, payload: MessageCreate)
         profile,
         payload.references,
         payload.collaboration_mode,
+        thread_settings=thread_settings,
     )
     return {"turn": turn, "toolProfile": profile.as_dict()}
 
@@ -7617,7 +7816,7 @@ async def _run_claimed_queue_item(thread_id: str, item: Dict[str, Any]) -> Dict[
     if project.kind != "system":
         profile.desktop = False
         profile.system_admin = False
-    await _rpc("thread/resume", {"threadId": thread_id, "excludeTurns": True}, target=target)
+    thread_settings = await _rpc("thread/resume", {"threadId": thread_id, "excludeTurns": True}, target=target)
     if bool(item.get("goal_mode")):
         await _rpc(
             "thread/goal/set",
@@ -7636,6 +7835,7 @@ async def _run_claimed_queue_item(thread_id: str, item: Dict[str, Any]) -> Dict[
         profile,
         item.get("references") or [],
         item.get("collaboration_mode"),
+        thread_settings=thread_settings,
     )
 
 

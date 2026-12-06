@@ -1,12 +1,21 @@
 """Resume unfinished Dex requests using the original execution context."""
 import asyncio
+from contextlib import contextmanager, closing
 import fcntl
 import json
 import logging
+import math
 import re
 import sqlite3
 import time
 from pathlib import Path
+
+@contextmanager
+def connection(*args, **kwargs):
+    # sqlite's context manager commits/rolls back but never closes the handle.
+    with closing(sqlite3.connect(*args, **kwargs)) as db:
+        with db:
+            yield db
 
 LOG = logging.getLogger(__name__)
 MARK = re.compile(r"(?im)^\s*Retomada:\s*(agora|onedrive|temporária|operador|concluída)\s*[.!]?\s*$")
@@ -22,7 +31,7 @@ def receipt_waiting(directory, thread, markers, delivered=()):
     if not markers:
         return False
     source = directory / "dot-system-bridge" / "requests.sqlite3"
-    with sqlite3.connect(source.as_uri() + "?mode=ro", uri=True) as db:
+    with connection(source.as_uri() + "?mode=ro", uri=True) as db:
         for rid, status in markers:
             row = db.execute("SELECT r.status,r.updated FROM requests r JOIN native_request_origins n ON r.id=n.id WHERE n.thread=? AND r.id=?", (thread, rid)).fetchone()
             if row is None or row[0] != status:
@@ -39,7 +48,7 @@ class Continuations:
             db.execute("CREATE TABLE IF NOT EXISTS delivered_blocks(thread TEXT, receipt TEXT, updated REAL, PRIMARY KEY(thread,receipt))")
             db.execute("CREATE TABLE IF NOT EXISTS waits(thread TEXT PRIMARY KEY, turn TEXT NOT NULL, receipts TEXT NOT NULL)")
     def db(self):
-        return sqlite3.connect(self.path)
+        return connection(self.path)
     def schedule(self, thread, turn, mode, delay=0):
         if not thread or not turn: return
         with self.db() as db:
@@ -95,7 +104,7 @@ class Continuations:
         if not row:
             return []
         source = self.path.parent / "dot-system-bridge" / "requests.sqlite3"
-        with sqlite3.connect(source.as_uri() + "?mode=ro", uri=True) as db:
+        with connection(source.as_uri() + "?mode=ro", uri=True) as db:
             versions = []
             for rid, status in json.loads(row[0]):
                 if status == "blocked":
@@ -119,6 +128,38 @@ def cloud_busy():
     except FileNotFoundError: return False
     except OSError: return True
     return False
+
+# System-owned exception bound to the authenticated native request origin.
+FRONIUS_RESUME_ORIGIN = ("project-96921b3806e0", "01a1eae6-c02c-7af2-bfdf-b78fcaef1a1a")
+
+
+def credit_resume_allowed(data, *, project_id=None, thread_id=None):
+    """Use the ordinary Codex bucket; scarce or unknown credit suspends resumes."""
+    buckets = data.get("rateLimitsByLimitId") or {}
+    bucket = buckets.get("codex")
+    if not bucket:
+        advertised = data.get("rateLimits")
+        candidates = [advertised, *buckets.values()]
+        bucket = next((b for b in candidates if isinstance(b, dict)
+                       and "spark" not in (str(b.get("limitId", "")) + str(b.get("limitName", ""))).lower()), None)
+    if not isinstance(bucket, dict):
+        return False
+    windows = [bucket.get(k) for k in ("primary", "secondary") if bucket.get(k) is not None]
+    if not windows:
+        return False
+    limit = 100 if (project_id, thread_id) == FRONIUS_RESUME_ORIGIN else 95
+    for window in windows:
+        used = window.get("usedPercent") if isinstance(window, dict) else None
+        if type(used) not in (int, float) or not math.isfinite(used) or not 0 <= used < limit:
+            return False
+    return True
+
+async def check_resume_credit(main, target, *, project_id=None, thread_id=None):
+    try:
+        data = await asyncio.wait_for(main._rpc("account/rateLimits/read", target=target), timeout=8)
+        return credit_resume_allowed(data, project_id=project_id, thread_id=thread_id)
+    except Exception:
+        return False
 
 async def monitor(work, context):
     from . import main
@@ -151,6 +192,11 @@ async def monitor(work, context):
                     work.later(thread,turn,300,attempt)
                     continue
                 target=main._bridge_for_project(project)
+                if not await check_resume_credit(main, target, project_id=project.id, thread_id=thread):
+                    # Preserve original turn, receipts and attempts; recheck without starting a turn.
+                    work.later(thread,turn,60,attempt)
+                    LOG.info("Retomada %s pausada: limite de créditos atingido ou leitura indisponível", thread)
+                    continue
                 history=await main._rpc("thread/turns/list",{"threadId":thread,"limit":1,"itemsView":"notLoaded","sortDirection":"desc"},target=target)
                 last=next(iter(history.get("data") or []),{})
                 if last.get("id") != turn:

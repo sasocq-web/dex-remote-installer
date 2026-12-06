@@ -61,8 +61,10 @@ class CodexBridge:
         self._resume_lock = asyncio.Lock()
         self._next_id = 1
         self._pending: Dict[Hashable, asyncio.Future[Any]] = {}
+        self._private_forks: set[Hashable] = set()
         self._server_request_tasks: set[asyncio.Task[None]] = set()
         self._loaded_threads: set[str] = set()
+        self._thread_settings: dict[str, dict[str, Any]] = {}
         self._active_threads: dict[str, str] = {}
         self._idle_tasks: dict[str, asyncio.Task] = {}
         self._fatal_error: str | None = None
@@ -171,6 +173,7 @@ class CodexBridge:
         self._fatal_error = None
         self.initialized = False
         self._loaded_threads.clear()
+        self._thread_settings.clear()
         process = self.process
         scope = self._process_scope
         self._process_scope = None
@@ -204,8 +207,8 @@ class CodexBridge:
                 thread_id = str((params or {}).get("threadId") or "")
                 self._cancel_idle(thread_id)
                 if method == "turn/start" and thread_id not in self._loaded_threads:
-                    await self._request_no_start("thread/resume", {"threadId": thread_id, "excludeTurns": True}, 120)
-                    self._loaded_threads.add(thread_id)
+                    resumed = await self._request_no_start("thread/resume", {"threadId": thread_id, "excludeTurns": True}, 120)
+                    self._remember_thread(thread_id, resumed)
                 try:
                     result = await self._request_no_start(method, params, timeout)
                 except (asyncio.TimeoutError, OSError):
@@ -213,7 +216,9 @@ class CodexBridge:
                     self.last_error = "Resultado da execução incerto; confira o histórico antes de reenviar."
                     raise
                 if method == "thread/start":
-                    self.mark_thread_loaded(str((result or {}).get("thread", {}).get("id") or ""))
+                    created_id = str((result or {}).get("thread", {}).get("id") or "")
+                    self._remember_thread(created_id, result)
+                    self.mark_thread_loaded(created_id)
                 return result
         return await self._request_no_start(method, params, timeout)
 
@@ -259,7 +264,7 @@ class CodexBridge:
                 # decision. Unsubscribe is not archive/delete or process killing.
                 result = await self._request_no_start('thread/unsubscribe', {'threadId': thread_id}, 20)
                 if (result or {}).get('status') in {'unsubscribed', 'notSubscribed', 'notLoaded'}:
-                    self._loaded_threads.discard(thread_id)
+                    self.forget_thread(thread_id)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -289,8 +294,18 @@ class CodexBridge:
             self._loaded_threads.add(thread_id)
             self._schedule_idle(thread_id)
 
+    def _remember_thread(self, thread_id: str, result: Any) -> None:
+        if not thread_id:
+            return
+        self._loaded_threads.add(thread_id)
+        if isinstance(result, dict):
+            self._thread_settings[thread_id] = {
+                key: result[key] for key in ("model", "reasoningEffort") if key in result
+            }
+
     def forget_thread(self, thread_id: str) -> None:
         self._loaded_threads.discard(thread_id)
+        self._thread_settings.pop(thread_id, None)
         self._cancel_idle(thread_id)
 
     async def ensure_thread_loaded(self, thread_id: str) -> Any:
@@ -305,21 +320,37 @@ class CodexBridge:
         async with self._resume_lock:
             self._cancel_idle(thread_id)
             if thread_id in self._loaded_threads:
-                return None
+                return {"thread": {"id": thread_id}, **self._thread_settings.get(thread_id, {})}
             self._check_capacity()
             result = await self._request_no_start(
                 "thread/resume", {"threadId": thread_id, "excludeTurns": True}, timeout=120
             )
-            self._loaded_threads.add(thread_id)
+            self._remember_thread(thread_id, result)
             return result
 
+    async def fork_for_prediction(self, thread_id: str) -> Any:
+        if not self.running or not self.initialized or thread_id not in self._loaded_threads:
+            return None
+        self._check_capacity()
+        return await self._request_no_start("thread/fork", {
+            "threadId": thread_id,
+            "ephemeral": True,
+            "excludeTurns": True,
+            "threadSource": "composer_predictions",
+            "experimentalPredictionMode": True,
+            "experimentalDisablePredictionMcp": True,
+            "config": {"thread_unload_delay_secs": 0},
+        }, 10, private_fork=True)
+
     async def _request_no_start(
-        self, method: str, params: Optional[Dict[str, Any]], timeout: float
+        self, method: str, params: Optional[Dict[str, Any]], timeout: float, *, private_fork: bool = False
     ) -> Any:
         request_id = await self._allocate_id()
         loop = asyncio.get_running_loop()
         future: asyncio.Future[Any] = loop.create_future()
         self._pending[request_id] = future
+        if private_fork:
+            self._private_forks.add(request_id)
         message: Dict[str, Any] = {"method": method, "id": request_id}
         if params is not None:
             message["params"] = params
@@ -334,6 +365,8 @@ class CodexBridge:
             if not future.done():
                 future.cancel()
             raise
+        finally:
+            self._private_forks.discard(request_id)
         if isinstance(response, dict) and "error" in response:
             raise CodexRPCError(method, response["error"])
         return response.get("result") if isinstance(response, dict) else response
@@ -380,6 +413,11 @@ class CodexBridge:
                 if request_id is not None and ("result" in message or "error" in message) and "method" not in message:
                     future = self._pending.pop(request_id, None)
                     if future and not future.done():
+                        if request_id in self._private_forks:
+                            created = str(((message.get("result") or {}).get("thread") or {}).get("id") or "")
+                            if created:
+                                self.private_threads.add(created)
+                                self._remember_thread(created, message["result"])
                         future.set_result(message)
                     continue
 
@@ -411,9 +449,11 @@ class CodexBridge:
                             self._schedule_idle(thread_id)
                     elif method == 'thread/closed':
                         self.forget_thread(thread_id)
-                    private = str((message.get("params") or {}).get("threadId") or "") in self.private_threads
+                    private = thread_id in self.private_threads
                     hub = self.private_events if private else self.events
                     await hub.publish({"kind": "notification", "workspace": self.label, "notification": message})
+                    if method == "thread/closed":
+                        self.private_threads.discard(thread_id)
                     continue
 
                 LOGGER.debug("Mensagem desconhecida do app-server: %s", message)
@@ -438,7 +478,7 @@ class CodexBridge:
         request_id = message.get("id")
         try:
             if str((message.get("params") or {}).get("threadId") or "") in self.private_threads:
-                await self._send({"id": request_id, "error": {"code": -32601, "message": "Tools are disabled for private health probes"}})
+                await self._send({"id": request_id, "error": {"code": -32601, "message": "Tools are disabled for private auxiliary turns"}})
                 return
             result = await self.server_request_handler(self.label, message) if self.server_request_handler else None
             if result is None:

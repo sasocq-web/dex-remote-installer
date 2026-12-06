@@ -5,6 +5,7 @@ Lifecycle, starts Android, opens TCP, or creates a second collector.
 """
 import asyncio, contextlib, fcntl, json, os, re, socket, stat, struct, time
 from pathlib import Path
+from .android_client_diagnostic import status as admission_diagnostic
 
 LIMIT=2_000_000
 FIELDS={
@@ -79,7 +80,9 @@ class Server:
     async def dispatch(self,data):
         value=checked(data);op=value['operation']
         if op=='state':return self.state()
-        if op=='emulator_status':return self.runtime.pool.status((value['workspace'],value['thread']))
+        if op=='emulator_status':
+            key=(value['workspace'],value['thread'])
+            return {**self.runtime.pool.status(key),'acquisition_diagnostic':admission_diagnostic(key)}
         if op in {'quiesce','resume_admission'}:
             if self.controller is None:raise ValueError('runtime_controller_unavailable')
             if op=='quiesce':return await self.controller.quiesce()
@@ -95,6 +98,8 @@ class Server:
                 raise ValueError('runtime_quiescing')
             self.runtime.command(value['arguments'])
             result=await self.runtime.execute(value['workspace'],value['thread'],value['arguments'],turn_active=True,turn_id=value['turn_id'])
+            if value['arguments'].get('operation')=='status' and type(result) is dict:
+                result={**result,'acquisition_diagnostic':admission_diagnostic((value['workspace'],value['thread']))}
             return {'value':result,'state':self.state()}
         if op=='emulator_view':
             return await self.runtime.pool.viewer_command((value['workspace'],value['thread']),value['token'],value['arguments'])

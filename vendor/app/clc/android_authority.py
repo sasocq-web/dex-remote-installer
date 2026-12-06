@@ -5,6 +5,7 @@ The future single runtime owns this store; no project-facing filesystem/API.
 """
 import contextlib, fcntl, json, os, stat, time, uuid, math, re
 from pathlib import Path
+from .android_client_diagnostic import owner_scope
 
 class AuthorityBusy(TimeoutError):
     """Existing authority lock is contended; no state was authorized."""
@@ -80,7 +81,8 @@ class Authority:
         with self.transaction():
             if self.read() is not None:raise ValueError('authority_busy_or_cleanup_required')
             if self.admission_check is not None:
-                if self.admission_check() is not True:raise ValueError('broker_lane_unavailable')
+                with owner_scope(owner):
+                    if self.admission_check() is not True:raise ValueError('broker_lane_unavailable')
             now=self.clock()
             if not math.isfinite(now):raise ValueError('authority_clock_invalid')
             value=dict(schema=1,generation=uuid.uuid4().hex,owner=list(owner),created=now,expires=now+ttl,phase='held',boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip())

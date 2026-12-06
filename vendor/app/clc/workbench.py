@@ -184,6 +184,29 @@ def install_workbench(
     store = JsonStore(config_dir / "workbench.json")
 
     tree_jobs = {}
+    tree_cache = {}
+    tree_lock = asyncio.Lock()
+
+    async def measure_storage_tree(key):
+        from .main import ControlPlaneError, _unpack_control, control_request_async, settings
+        from .pc_insights import TreeOutputTruncated, read_storage_tree
+
+        async def scan(argv, *, timeout):
+            response = await control_request_async(
+                "host-admin", {"operation": "exec", "argv": argv, "timeout": timeout},
+                socket_path=settings.control_broker_socket, timeout=timeout + 10,
+            )
+            result = _unpack_control(response)
+            if not isinstance(result, dict) or result.get("returncode") != 0:
+                raise ControlPlaneError("Leitura administrativa do host falhou")
+            if result.get("truncated"):
+                raise TreeOutputTruncated
+            return result.get("output") or ""
+
+        try:
+            return await read_storage_tree(key, scan, tree_cache, tree_lock)
+        except (ControlPlaneError, OSError, ValueError, TreeOutputTruncated) as exc:
+            raise HTTPException(503, "Leitura indisponível. Atualize o volume ou tente uma pasta menor.") from exc
 
     def list_immediate_folders(key):
         from itertools import islice
@@ -198,36 +221,268 @@ def install_workbench(
                 "children": [{"path": name} for name in sorted(names[:500])]}
 
 
-    @app.get("/api/control/pc-storage-tree-status")
-    async def storage_tree_status(request: Request, path: str = "/", preview: bool = False):
-        session_guard(request)
-        from .main import control_pc_storage_tree_api
-        if not path.startswith("/") or len(path) > 4096:
+    def storage_path(path):
+        if not path.startswith("/") or len(path) > 4096 or "\0" in path:
             raise HTTPException(400, "Caminho inválido")
         key = os.path.realpath(path)
         if key.startswith(("/proc", "/sys", "/dev", "/run")) or not os.path.isdir(key):
             raise HTTPException(400, "Pasta indisponível para análise")
+        return key
+
+    file_lock = asyncio.Lock()
+
+    @app.get("/api/control/pc-storage-largest-files")
+    async def storage_largest_files(request: Request, path: str):
+        from .pc_storage_detail import CONTAINER_FILES_ARGV, CONTAINER_STORE, largest_files, parse_container_files
+
+        session_guard(request)
+        if file_lock.locked():
+            raise HTTPException(503, "Outra leitura de arquivos está em andamento. Tente novamente.")
+        async with file_lock:
+            if path == CONTAINER_STORE:
+                from .main import ControlPlaneError, _unpack_control, control_request_async, settings
+
+                try:
+                    result = _unpack_control(await control_request_async(
+                        "host-admin", {"operation": "exec", "argv": CONTAINER_FILES_ARGV, "timeout": 4},
+                        socket_path=settings.control_broker_socket, timeout=7,
+                    ))
+                    if not isinstance(result, dict) or result.get("returncode") != 0 or result.get("truncated"):
+                        raise ValueError("Listagem administrativa indisponível")
+                    return parse_container_files(result.get("output") or "")
+                except (ControlPlaneError, OSError, ValueError) as exc:
+                    raise HTTPException(503, "Não foi possível listar os arquivos agora. Tente novamente.") from exc
+            key = await asyncio.to_thread(storage_path, path)
+            try:
+                # Let the bounded worker finish before admitting another scan.
+                worker = asyncio.create_task(asyncio.to_thread(largest_files, key))
+                try:
+                    return await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    await asyncio.gather(worker, return_exceptions=True)
+                    raise
+            except PermissionError as exc:
+                raise HTTPException(403, "A pasta exige permissões adicionais para listar arquivos.") from exc
+            except OSError as exc:
+                raise HTTPException(503, "Pasta indisponível durante a leitura.") from exc
+
+    smart_lock = asyncio.Lock()
+    smart_cache = {}
+
+    @app.get("/api/control/pc-storage-smart")
+    async def storage_smart(request: Request):
+        from .main import control_request_async, settings
+        from .pc_storage_detail import smart_summary, smart_targets
+
+        session_guard(request)
+        if smart_lock.locked():
+            raise HTTPException(503, "Já existe uma consulta SMART em andamento. Tente novamente.")
+
+        async def query(argv):
+            response = await control_request_async(
+                "host-admin", {"operation": "exec", "argv": ["smartctl", *argv], "timeout": 5},
+                socket_path=settings.control_broker_socket, timeout=8,
+            )
+            result = response.get("result", {}).get("output")
+            if not isinstance(result, dict) or result.get("truncated"):
+                return ""
+            return result.get("output") or ""
+
+        async with smart_lock:
+            if smart_cache and time.time() - smart_cache["checked_at"] < 120:
+                return smart_cache
+            targets = smart_targets(await query(["--scan"]))
+            if not targets:
+                raise HTTPException(503, "Nenhum disco disponível para consulta SMART.")
+            devices = []
+            for device, kind in targets:
+                standby = ["-n", "standby"] if kind in {"sat", "ata"} else []
+                raw = await query(["-j", "-H", "-A", *standby, "-d", kind, device])
+                devices.append(smart_summary(device, raw))
+            smart_cache.update(devices=devices, checked_at=time.time())
+            return smart_cache
+
+    volume_job = None
+    volume_cache = {}
+
+    def observe_chart(done):
+        if not done.cancelled():
+            done.exception()
+
+    async def volume_chart_status(key, *, folder=False):
+        from .pc_volume_chart import scan_volume_chart
+
+        nonlocal volume_job
+        info = await asyncio.to_thread(os.stat, key)
+        identity = (key, info.st_dev, info.st_ino)
+        now = time.monotonic()
+        if volume_job and volume_job["task"].done():
+            job = volume_job
+            volume_job = None
+            job_key = job["identity"]
+            try:
+                final = job["task"].result()
+                if job_key == identity:
+                    volume_cache[identity] = (now, final)
+            except (OSError, ValueError) as exc:
+                if job_key == identity:
+                    raise HTTPException(503, "O volume ficou indisponível durante a leitura.") from exc
+            else:
+                if job_key == identity:
+                    while len(volume_cache) > 16:
+                        volume_cache.pop(next(iter(volume_cache)))
+                    return final
+        cached = volume_cache.get(identity)
+        if cached and now - cached[0] < 120:
+            return cached[1]
+        if volume_job is not None:
+            if volume_job["identity"] != identity:
+                raise HTTPException(503, "Outro volume está em medição. Tente novamente ao terminar.")
+            return {"pending": True, "listing": volume_job.get("listing")}
+        job = {"identity": identity}
+
+        async def measure():
+            def publish(value):
+                if folder:
+                    value.update(volume_chart=False, live_scan=True)
+                job.update(listing=value)
+            result = await scan_volume_chart(key, publish)
+            if folder:
+                result.update(volume_chart=False, live_scan=True)
+            current = await asyncio.to_thread(os.stat, key)
+            if (key, current.st_dev, current.st_ino) != identity:
+                raise ValueError("Volume alterado")
+            return result
+
+        task = asyncio.create_task(measure())
+        task.add_done_callback(observe_chart)
+        job["task"] = task
+        volume_job = job
+        return {"pending": True}
+
+    root_audit_start_lock = asyncio.Lock()
+    root_audit_dispatch = None
+    root_audit_errors = {}
+    audit_report_lock = asyncio.Lock()
+    root_audit_cache = {}
+
+    async def root_audit_chart(path="/"):
+        from .pc_root_audit import PORTABLE, audit_chart, audit_unit, read_audit_report
+
+        volume = PORTABLE if path == PORTABLE or path.startswith(PORTABLE + "/") else "/"
+        async with audit_report_lock:
+            try:
+                unit = await asyncio.to_thread(audit_unit, volume)
+                now = time.monotonic()
+                cached = root_audit_cache.get(volume)
+                if not cached or cached[0] != unit or now - cached[1] >= 5:
+                    report = await asyncio.to_thread(read_audit_report, volume)
+                    root_audit_cache[volume] = (unit, now, report)
+                else:
+                    report = cached[2]
+            except (OSError, subprocess.SubprocessError):
+                return None
+        try:
+            return await asyncio.to_thread(audit_chart, report, path, volume)
+        except OSError:
+            return None
+
+    async def dispatch_root_audit(volume, argv):
+        from .main import ControlPlaneError, _unpack_control, control_request_async, settings
+
+        try:
+            result = _unpack_control(await control_request_async(
+                "host-admin", {"operation": "exec", "argv": argv, "timeout": 10},
+                socket_path=settings.control_broker_socket, timeout=130,
+            ))
+            if not isinstance(result, dict) or result.get("returncode") != 0:
+                raise ControlPlaneError("Medição não iniciada")
+        except (ControlPlaneError, OSError, subprocess.SubprocessError):
+            root_audit_errors[volume] = "Não foi possível iniciar a medição completa. Consulte o estado antes de tentar novamente."
+
+    @app.get("/api/control/pc-storage-root-audit")
+    async def root_storage_audit_status(request: Request, volume: str = "/"):
+        from .pc_root_audit import AUDIT_VOLUMES, audit_running
+
+        session_guard(request)
+        if volume not in AUDIT_VOLUMES:
+            raise HTTPException(400, "Volume indisponível para medição completa.")
+        dispatch = root_audit_dispatch
+        pending = dispatch is not None and dispatch[0] == volume and not dispatch[1].done()
+        try:
+            running = pending or await asyncio.to_thread(audit_running, volume)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise HTTPException(503, "Volume indisponível. Confira se o disco está conectado.") from exc
+        return {
+            "running": running,
+            "chart": await root_audit_chart(volume),
+            "dispatch_error": None if running else root_audit_errors.get(volume),
+        }
+
+    @app.post("/api/control/pc-storage-root-audit", status_code=202)
+    async def start_root_storage_audit(request: Request, volume: str = "/"):
+        from .pc_root_audit import AUDIT_VOLUMES, active_audits, audit_argv, audit_unit
+
+        nonlocal root_audit_dispatch
+        session_guard(request, mutate=True)
+        if volume not in AUDIT_VOLUMES:
+            raise HTTPException(400, "Volume indisponível para medição completa.")
+        conflict = "Outro disco está em medição. Aguarde para atualizar este volume."
+        async with root_audit_start_lock:
+            if root_audit_dispatch is not None and not root_audit_dispatch[1].done():
+                if root_audit_dispatch[0] != volume:
+                    raise HTTPException(409, conflict)
+                return {"running": True}
+            try:
+                unit = await asyncio.to_thread(audit_unit, volume)
+                active = await asyncio.to_thread(active_audits)
+                if unit not in active:
+                    if active:
+                        raise HTTPException(409, conflict)
+                    argv = await asyncio.to_thread(audit_argv, volume)
+                    root_audit_dispatch = (volume, asyncio.create_task(dispatch_root_audit(volume, argv)))
+                root_audit_errors.pop(volume, None)
+                return {"running": True}
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise HTTPException(503, "Volume indisponível. Confira se o disco está conectado.") from exc
+
+    @app.get("/api/control/pc-storage-tree-status")
+    async def storage_tree_status(request: Request, path: str = "/", preview: bool = False, live: bool = False):
+        session_guard(request)
+        if not live and path.startswith("/") and len(path) <= 4096 and "\0" not in path:
+            chart = await root_audit_chart(os.path.normpath(path))
+            if chart:
+                return chart
+        key = storage_path(path)
+        if live and not await asyncio.to_thread(os.path.ismount, key):
+            return await volume_chart_status(key, folder=True)
+        if await asyncio.to_thread(os.path.ismount, key):
+            return await volume_chart_status(key)
         partial = {"pending": True}
-        if preview:
-            partial["listing"] = await asyncio.to_thread(list_immediate_folders, key)
         now = time.monotonic()
         for name, (task, started) in list(tree_jobs.items()):
-            if task.done() and now - started > 300:
+            if task.done() and now - started > 60:
                 tree_jobs.pop(name)
         if key not in tree_jobs:
-            if len(tree_jobs) >= 128 or sum(not task.done() for task, _ in tree_jobs.values()) >= 4:
-                return partial
-            task = asyncio.create_task(control_pc_storage_tree_api(request, path))
-            # Observe failures even if the browser leaves before the next poll.
-            task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
-            tree_jobs[key] = (task, now)
-        task, _ = tree_jobs[key]
-        if not task.done():
+            if len(tree_jobs) < 128 and sum(not task.done() for task, _ in tree_jobs.values()) < 4:
+                task = asyncio.create_task(measure_storage_tree(key))
+                # Observe failures even if the browser leaves before the next poll.
+                def record_completion(done):
+                    tree_jobs[key] = (done, time.monotonic())
+                    if not done.cancelled():
+                        done.exception()
+                task.add_done_callback(record_completion)
+                tree_jobs[key] = (task, now)
+        task, _ = tree_jobs.get(key, (None, 0))
+        if task is None or not task.done():
+            if preview:
+                partial["listing"] = await asyncio.to_thread(list_immediate_folders, key)
             return partial
         try:
             return task.result()
         except Exception:
-            tree_jobs.pop(key, None)
+            if preview:
+                tree_jobs.pop(key, None)
             raise
 
     def project(request: Request, project_id: str, mutate: bool = False) -> Any:

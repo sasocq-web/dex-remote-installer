@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import time
 from collections import defaultdict
 from pathlib import PurePosixPath
 from typing import Any
@@ -168,3 +170,100 @@ def process_snapshot(raw: str, *, limit: int = 80) -> dict[str, Any]:
         }
     ordered_groups = sorted(groups.values(), key=lambda item: item["memory_bytes"], reverse=True)
     return {"groups": ordered_groups, "processes": processes[: max(1, min(limit, 200))]}
+
+
+class TreeOutputTruncated(Exception):
+    pass
+
+
+def parse_tree_scan(raw: str, root: str, checked_at: float, depth: int) -> dict[str, dict]:
+    """Build the selected view and one level of drill-downs from a single walk."""
+    from posixpath import dirname
+
+    sizes = {}
+    groups = defaultdict(list)
+    if not raw.endswith("\0"):
+        raise ValueError("Leitura incompleta")
+    for record in raw[:-1].split("\0"):
+        size, separator, path = record.partition("\t")
+        if separator and path.startswith("/"):
+            sizes[path] = int(size)
+            if path != root:
+                groups[dirname(path)].append(path)
+    if root not in sizes:
+        raise ValueError("Total da pasta indisponível")
+
+    def view(path):
+        children = sorted(groups[path], key=lambda name: (-sizes[name], name))
+        return {
+            "path": path, "size": sizes[path],
+            "children": [
+                {"path": name, "size": sizes[name],
+                 "label": PATH_LABELS.get(name) or TOP_LEVEL_LABELS.get(name)}
+                for name in children[:500]
+            ],
+            "own_bytes": max(0, sizes[path] - sum(sizes[name] for name in children)),
+            "omitted_bytes": sum(sizes[name] for name in children[500:]),
+            "child_count": len(children), "truncated": len(children) > 500,
+            "checked_at": checked_at, "scan_root": root,
+        }
+
+    result = {root: view(root)}
+    if depth == 2:
+        for item in result[root]["children"][:32]:
+            path = item["path"]
+            result[path] = view(path)
+    return result
+
+
+async def read_storage_tree(normalized, scan, cache, lock):
+    def identity(folder):
+        info = os.stat(folder)
+        return info.st_dev, info.st_ino
+
+    def lookup(key):
+        cached = cache.get(key)
+        if cached and time.time() - cached["checked_at"] < 300:
+            return cached
+
+    key = (normalized, identity(normalized))
+    cached = lookup(key)
+    if cached:
+        return cached
+    async with lock:
+        cached = lookup(key)
+        if cached:
+            return cached
+        if identity(normalized) != key[1]:
+            raise ValueError("O volume mudou durante a espera")
+        argv = ["du", "-x", "-B1", "--null", "--exclude=/proc", "--exclude=/sys",
+                "--exclude=/dev", "--exclude=/run", "--exclude=*/.cache/sasocq-transport",
+                "--exclude=/var/lib/sasocq-control/vm-portable"]
+        budget = 180
+        deadline = time.monotonic() + budget
+        depth = 2
+        try:
+            raw = await scan(
+                [*argv, "--max-depth=2", "--", normalized], timeout=budget)
+        except TreeOutputTruncated:
+            remaining = int(deadline - time.monotonic())
+            if remaining < 1:
+                raise
+            depth = 1
+            raw = await scan(
+                [*argv, "--max-depth=1", "--", normalized], timeout=remaining)
+        if identity(normalized) != key[1]:
+            raise ValueError("O volume mudou durante a leitura")
+        snapshots = parse_tree_scan(raw, normalized, time.time(), depth)
+        for folder, value in snapshots.items():
+            try:
+                folder_id = key[1] if folder == normalized else identity(folder)
+            except OSError:
+                continue
+            if folder_id[0] == key[1][0]:
+                cached_key = (folder, folder_id)
+                cache.pop(cached_key, None)
+                cache[cached_key] = value
+        while len(cache) > 100:
+            cache.pop(next(iter(cache)))
+        return snapshots[normalized]

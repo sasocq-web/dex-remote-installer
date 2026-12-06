@@ -31,6 +31,12 @@ SYSTEM_FILES = {
     "system/playwright/playwright_mcp_proxy.py",
 }
 REQUIRED_BROWSER_FILES = {"scripts/run-playwright-mcp", "system/playwright/playwright_mcp_proxy.py"}
+FIDO2_SUFFIX_LIST = "clc/_vendor/fido2/public_suffix_list.dat"
+FIDO2_PACKAGE_DATA = {
+    FIDO2_SUFFIX_LIST,
+    "clc/_vendor/fido2/py.typed",
+    "clc/_vendor/fido2-copyright",
+}
 IGNORED_NAMES = (
     ".bak",
     ".before-",
@@ -61,7 +67,7 @@ def latest_release_id() -> str:
 def wanted(relative: str) -> bool:
     path = Path(relative)
     name = path.name
-    if relative == "VERSION":
+    if relative == "VERSION" or relative in FIDO2_PACKAGE_DATA:
         return True
     if any(marker in name for marker in IGNORED_NAMES):
         return False
@@ -136,7 +142,10 @@ def resolve_startup_conflict(content: bytes) -> bytes | None:
         before = text[:match.start()]
         if digest == "2a84e9b0283b0a79056bfabc8d7fd8c5ad628da611b901004b2996418ff95f5a" and before.endswith("async def _share_system_account_with_projects() -> None:\n"):
             return remote
-        if digest == "9198913ca079ebf714596063088f40f3d1258e95647593a10e712a1b75d1ec1d" and before.endswith('    if project.kind != "system":\n        profile.desktop = False\n'):
+        if digest in {
+            "9198913ca079ebf714596063088f40f3d1258e95647593a10e712a1b75d1ec1d",
+            "ef1388b20f182996e30413294c2482d2179b2b9beeb133273c3e9f0fbefaafe5",
+        } and before.endswith('    if project.kind != "system":\n        profile.desktop = False\n'):
             return remote.replace("profile.system_admin = True", "profile.system_admin = False", 1)
         return match.group(0)
 
@@ -180,6 +189,13 @@ def resolve_styles_tail_conflict(content: bytes) -> bytes | None:
     match = matches[0]
     local = match.group("local")
     remote = match.group("remote")
+    # The portable stylesheet omits the upstream desktop-density overrides.
+    # Keep that omission, and import the reviewed mobile and composer changes.
+    digest = hashlib.sha256((local + "\0" + remote).encode()).hexdigest()
+    if digest == "823944fed01c347d6653b1f3eea8ab57efe1b8a010571c5dd4c337a01d5dce4b" and not text[match.end():].strip():
+        density_start = remote.index("/* Desktop density:")
+        composer_start = remote.index(".composer textarea.has-composer-prediction")
+        return (text[:match.start()] + remote[:density_start] + remote[composer_start:]).encode("utf-8")
     if (
         not local.startswith('body[data-install-mode="projects"] #open-system,')
         or '#system-control' not in local
@@ -238,6 +254,14 @@ def merge_maps(base: dict[str, bytes], local: dict[str, bytes], remote: dict[str
         b = base.get(relative)
         l = local.get(relative)
         r = remote.get(relative)
+        if relative == FIDO2_SUFFIX_LIST and r is not None:
+            # FIDO2 ignores PSL comments. Omit submitter contact annotations
+            # from portable artifacts without modifying any suffix rule.
+            merged[relative] = b"".join(
+                line for line in r.splitlines(keepends=True)
+                if not (line.lstrip().startswith(b"//") and b"@" in line)
+            )
+            continue
         # VERSION is upstream metadata. The portable suffix is reapplied after
         # the source merge, so concurrent edits here are never a code conflict.
         if relative == "VERSION":
@@ -321,24 +345,26 @@ def main() -> int:
     release_pattern = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}")
     if not release_pattern.fullmatch(base_id) or not release_pattern.fullmatch(remote_id):
         raise RuntimeError("identificador de release inválido")
-    if base_id == remote_id and all((LOCAL_ROOT / name).is_file() for name in REQUIRED_BROWSER_FILES):
+    remote_release = RELEASE_ROOT / remote_id
+    remote_root = remote_release / "app"
+    required_files = set(REQUIRED_BROWSER_FILES)
+    if (remote_root / "clc/backup_approval.py").is_file():
+        required_files.add(FIDO2_SUFFIX_LIST)
+    if base_id == remote_id and all((LOCAL_ROOT / name).is_file() for name in required_files):
         print(json.dumps({"changed": False, "release": remote_id}, ensure_ascii=False))
         return 3
 
     base_root = RELEASE_ROOT / base_id / "app"
-    remote_release = RELEASE_ROOT / remote_id
-    remote_root = remote_release / "app"
     base = collect(base_root)
     local = collect(LOCAL_ROOT)
     remote = collect(remote_root)
     local_digest = digest(local)
-    # These runtime files were absent from the old export allowlist, not
-    # intentionally deleted by the portable package. Restore them once and
-    # merge future upstream updates normally.
-    for relative in REQUIRED_BROWSER_FILES:
+    # Older portable exports omitted selected browser and FIDO2 resources.
+    for relative in required_files:
         if relative not in remote:
             raise RuntimeError(f"runtime obrigatório ausente na release: {relative}")
-        if relative not in local and relative in base:
+    for relative in required_files | FIDO2_PACKAGE_DATA:
+        if relative not in local and relative in base and relative in remote:
             local[relative] = base[relative]
     merged = merge_maps(base, local, remote)
     # The portable system service is only a client of the Android authority.

@@ -226,6 +226,7 @@
   }
 
   function toggleVoice() {
+    if (!projectId()) return toast("Selecione um projeto para usar o ditado.", "error");
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRecognition) return toast("Este navegador não oferece ditado por voz.", "error");
     if (wb.recognition) { wb.recognition.stop(); return; }
@@ -234,7 +235,13 @@
     recognition.interimResults = true;
     recognition.continuous = true;
     const original = document.getElementById("prompt")?.value || "";
+    const viewGeneration = window.dexWorkbenchContext?.().viewGeneration;
     recognition.onresult = event => {
+      if (window.dexWorkbenchContext?.().viewGeneration !== viewGeneration) {
+        recognition.onresult = null;
+        recognition.abort();
+        return;
+      }
       let text = "";
       for (let index = event.resultIndex; index < event.results.length; index += 1) text += event.results[index][0].transcript;
       window.dexSetPrompt?.(`${original}${original && text ? " " : ""}${text}`);

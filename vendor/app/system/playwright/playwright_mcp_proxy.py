@@ -87,8 +87,8 @@ CREDENTIAL_TOOL = {
                 "maxLength": 1000,
             },
             "one_time_code_target": {
-                "type": "string",
-                "description": "Referência exata do campo de código temporário no snapshot ou seletor único.",
+                "oneOf": [{"type": "string"}, {"type": "array", "minItems": 2, "maxItems": 12, "uniqueItems": True, "items": {"type": "string", "minLength": 1, "maxLength": 500}}],
+                "description": "Campo único do código, ou lista ordenada de seletores CSS para campos separados de um dígito.",
                 "maxLength": 1000,
             },
             "submit_target": {
@@ -636,11 +636,96 @@ def _prepare_http_auth(url):
         raise ValueError("não foi possível vincular o desafio à página isolada")
     return {"target_id":match.group(1),"url":url}
 
+
+def _split_otp_eval(function):
+    result = _internal_tool_call("browser_evaluate", {"function": function}, timeout=20)
+    for item in result.get("content", []):
+        match = re.match(r"^### Result\s*\n([^\n]+)", item.get("text", ""))
+        if match:
+            return json.loads(match.group(1))
+    raise ValueError("O navegador não confirmou a operação nos campos do código.")
+
+
+def _split_otp_prepare(selectors, origin):
+    if not origin or not origin.startswith("https://"):
+        raise ValueError("O código dividido exige uma página HTTPS.")
+    if not 2 <= len(selectors) <= 12 or any(
+        not isinstance(s, str) or not 1 <= len(s.strip()) <= 500 for s in selectors
+    ):
+        raise ValueError("Informe de 2 a 12 seletores CSS na ordem dos dígitos.")
+    name = "__sasocq_otp_" + uuid.uuid4().hex
+    setup = """async ([name, origin, selectors]) => {
+        if (location.origin !== origin || window !== top) return null;
+        const fields = selectors.map(s => {
+            const matches = document.querySelectorAll(s);
+            return matches.length === 1 ? matches[0] : null;
+        });
+        const ready = el => el instanceof HTMLInputElement && el.ownerDocument === document &&
+            el.isConnected && !el.matches(':disabled') && !el.readOnly && el.maxLength === 1 &&
+            ['text','tel','password','number'].includes(el.type) && el.getClientRects().length > 0;
+        if (new Set(fields).size !== fields.length || !fields.every(el =>
+            ready(el) && el.form === fields[0].form && el.value === '')) return null;
+        const algorithm = {name:'RSA-OAEP', modulusLength:2048,
+            publicExponent:new Uint8Array([1,0,1]), hash:'SHA-256'};
+        const keys = await crypto.subtle.generateKey(algorithm, false, ['encrypt','decrypt']);
+        const pub = await crypto.subtle.exportKey('spki', keys.publicKey);
+        const timer = setTimeout(() => delete window[name], 300000);
+        Object.defineProperty(window, name, {configurable:true, value:async ciphertext => {
+            delete window[name];
+            clearTimeout(timer);
+            if (!ciphertext || location.origin !== origin) return false;
+            const bytes = Uint8Array.from(atob(ciphertext), c => c.charCodeAt(0));
+            const raw = new Uint8Array(await crypto.subtle.decrypt({name:'RSA-OAEP'}, keys.privateKey, bytes));
+            try {
+                if (raw.length !== fields.length || !raw.every(b => b >= 48 && b <= 57) ||
+                    !fields.every(el => ready(el) && el.value === '')) return false;
+                const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;
+                for (let i=0; i<fields.length; i++) {
+                    const el = fields[i];
+                    if (!ready(el) || location.origin !== origin) return false;
+                    el.focus();
+                    const digit = String.fromCharCode(raw[i]);
+                    setter.call(el, digit);
+                    el.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:digit}));
+                    el.dispatchEvent(new Event('change',{bubbles:true}));
+                    if (el.value !== digit) return false;
+                }
+                return fields.every((el,i) => el.value === String.fromCharCode(raw[i]));
+            } finally { raw.fill(0); }
+        }});
+        return btoa(String.fromCharCode(...new Uint8Array(pub)));
+    }"""
+    public = _split_otp_eval("() => (" + setup + ")(" + json.dumps([name, origin, selectors]) + ")")
+    if not isinstance(public, str):
+        raise ValueError("Confira a ordem e a identificação única dos campos vazios de um dígito.")
+    return name, public
+
+
+def _split_otp_finish(binding, value, count):
+    import base64
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{%d}" % count, value):
+        raise ValueError("O número de dígitos não corresponde aos campos.")
+    name, public = binding
+    key = serialization.load_der_public_key(base64.b64decode(public, validate=True))
+    if not isinstance(key, rsa.RSAPublicKey) or key.key_size != 2048:
+        raise ValueError("Chave temporária da página inválida.")
+    algorithm = hashes.SHA256()
+    encrypted = key.encrypt(value.encode("ascii"), padding.OAEP(
+        mgf=padding.MGF1(algorithm=algorithm), algorithm=algorithm, label=None))
+    payload = json.dumps(base64.b64encode(encrypted).decode("ascii"))
+    if _split_otp_eval("() => window[" + json.dumps(name) + "]?.(" + payload + ") ?? false") is not True:
+        raise ValueError("O navegador não confirmou todos os campos. Confira a página antes de tentar novamente.")
+
+
 def _handle_credential_call(message: dict[str, Any]) -> None:
     request_id = message.get("id")
     params = message.get("params") or {}
     arguments = params.get("arguments") or {}
     secret_content: dict[str, Any] = {}
+    split_binding = None
     try:
         if not isinstance(arguments, dict):
             raise ValueError("parâmetros de credenciais inválidos")
@@ -663,6 +748,11 @@ def _handle_credential_call(message: dict[str, Any]) -> None:
         request_token = str(arguments.get("request_token") or "").strip()
         if not re.fullmatch(r"[0-9a-fA-F-]{32,64}", request_token):
             raise ValueError("request_token inválido; gere um UUID novo para esta chamada")
+        split = arguments.get("one_time_code_target")
+        if isinstance(split, list):
+            if any(arguments.get(k) for k in ("login_target","password_target","submit_target","http_auth_url")):
+                raise ValueError("Preencha o grupo de código em uma chamada exclusiva.")
+            split_binding = _split_otp_prepare(split, origin)
         answer = _request_protected_credentials(
             request_token,
             site,
@@ -695,6 +785,10 @@ def _handle_credential_call(message: dict[str, Any]) -> None:
             raise ValueError("o formulário protegido não devolveu conteúdo válido")
         secret_content = content
         _remember_protected_values(content)
+        if split_binding:
+            _split_otp_finish(split_binding, content.get("one_time_code"), len(split))
+            _credential_result(request_id, "O navegador confirmou o preenchimento de todos os campos do código.")
+            return
         fields = []
         for field, target, field_type in requested:
             value = content.get(field)
@@ -715,6 +809,11 @@ def _handle_credential_call(message: dict[str, Any]) -> None:
                 safe_error = safe_error.replace(value, "••••")
         _credential_result(request_id, f"Não foi possível preencher as credenciais: {safe_error}", error=True)
     finally:
+        if split_binding:
+            try:
+                _split_otp_eval("() => window[" + json.dumps(split_binding[0]) + "]?.(null) ?? false")
+            except Exception:
+                pass
         for key in list(secret_content):
             secret_content[key] = ""
 

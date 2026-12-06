@@ -10,7 +10,7 @@
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icons/codex-remoto-192.png" type="image/png">
   <link rel="apple-touch-icon" href="/icons/codex-remoto-192.png">
-  <link rel="stylesheet" href="/styles.css?v=pc-overview-local-storage-tree-20261111-disk-progress-20261106-eta-visible-async-questions-v2-20261105-enhancements-polish-20261105-questions-20261105-orientation-collapse-20260909-312-queue-editor313-queue-collapse314-plain-messages315-secure-credential-vault329-automation-menu333-execution343-reading344-request-progress-20261113-gradient-substeps-desktop-buttons-20261114-portable">
+  <link rel="stylesheet" href="/styles.css?v=composer-predictions-20261206-portable">
   <link rel="stylesheet" href="/workbench.css?v=modern-workbench-20260830-4-workspace-v1-reading344">
   <link rel="stylesheet" href="/rich-ui-20261017/conversation-rich.css?v=reading344">
   <link rel="stylesheet" href="/rich-ui-20261017/katex.min.css">
@@ -168,6 +168,10 @@
                 <option value="enabled">Permitida</option>
                 <option value="restricted">Bloqueada</option>
               </select></label>
+              <label>Sugestões automáticas<select id="composer-predictions-select">
+                <option value="on">Ativadas</option>
+                <option value="off">Desativadas</option>
+              </select></label>
             </div>
           </details>
           <button id="composer-tools" class="tool-profile-chip" title="Ferramentas associadas à conversa">Sem ferramentas</button>
@@ -180,11 +184,12 @@
         <div class="composer">
           <button id="add-button" class="icon-button composer-icon" type="button" aria-label="Adicionar" title="Adicionar arquivos, imagens, meta, planejamento ou plugins">＋</button>
           <button id="mention-button" class="icon-button composer-icon" aria-label="Mencionar" title="Referenciar projeto, pasta, conversa, skill, plugin, Chrome ou servidor">@</button>
-          <textarea id="prompt" rows="1" placeholder="Converse com o Codex…" maxlength="200000"></textarea>
+          <textarea id="prompt" aria-label="Mensagem para o Codex" rows="1" placeholder="Converse com o Codex…" maxlength="200000"></textarea>
           <div class="composer-running-actions" role="group" aria-label="Controles da execução">
             <button id="interrupt-button" class="danger-button composer-action hidden" aria-label="Parar" title="Parar execução"><span aria-hidden="true">■</span><span class="composer-action-label">Parar</span></button>
             <button id="queue-button" class="primary-button composer-action hidden" aria-label="Adicionar à fila" title="Adicionar à fila"><span aria-hidden="true">☷</span><span class="composer-action-label">Fila</span></button>
           </div>
+          <button type="button" id="accept-composer-prediction" class="secondary-button composer-prediction-button" aria-label="Inserir sugestão no rascunho" hidden>Usar sugestão</button>
           <button id="send-button" class="primary-button composer-send" aria-label="Enviar" title="Enviar">↑</button>
         </div>
         <input id="composer-file-input" class="hidden" type="file" multiple>
@@ -771,11 +776,11 @@
 
   <div id="toast-container" class="toast-container" aria-live="assertive"></div>
   <script src="/rich-ui-20261017/conversation-rich.js" defer></script>
-  <script src="/app.js?v=pc-overview-local-home-list-project-overview-20261112-storage-tree-20261111-disk-progress-20261106-eta-visible-async-questions-v2-20261105-enhancements-polish-20261105-questions-20261105-credit-validity-20261105-hd-capacity-20261103-credential-input-stability-20261031-upload-conversation-20261024-canvas-auth321-gnome-codex3-secure-credential-vault329-gnome-codex3-device-admin335-gnome-codex3-rich-conversations-20261017-workspace-v1-menu341-overview342-gnome-codex3-execution343-activity346-follow1-gnome-codex3-recent-order-20261113-request-progress-20261113-gradient-tree-async-fast-substeps-portable" defer></script>
+  <script src="/app.js?v=ssd-dispatch-final-20261206-portable" defer></script>
   <script src="/sites.js?v=conversation-approval-persistence-20260906-300" defer></script>
   <script src="/automations.js?v=automation-menu333" defer></script>
   <script src="/operations.js?v=queue-reorder-20260908-304-queue-editor313-queue-collapse314-conversation-load317-home-list-20261112-recent-order-20261113" defer></script>
-  <script src="/workbench.js?v=modern-workbench-20260830-4-workspace-v1" defer></script>
+  <script src="/workbench.js?v=composer-scope-20261123" defer></script>
   <script src="/conversation-workspace.js?v=20261017-overview342-reading344-toolbar345" defer></script>
   <script src="/sidebar-shortcuts.js?v=shortcuts346" defer></script>
 </body>

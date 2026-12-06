@@ -429,9 +429,14 @@ function renderPCResources(data) {
     ${(data.volumes || []).filter(v => v.path !== "/" && v.path !== "/boot" && v.path !== "/boot/efi").map(v => `<button type="button" class="pc-resource-card pc-disk-button" data-pc-tree="${escapeHTML(v.path)}"><span>${v.rotational ? "HD" : "SSD"} ${v.external ? "externo" : "volume"}</span><strong>${formatBytes(v.free)} livres</strong><small>${v.percent}% usado de ${formatBytes(v.total)} • ${escapeHTML(v.model)}</small><small>${escapeHTML(v.path)} • Ver árvore de dados</small></button>`).join("")}
     ${disks.filter(d => d.transport === "usb" && !(data.volumes || []).some(v => v.model === d.model)).map(d => `<article class="pc-resource-card"><span>${d.rotational ? "HD" : "SSD"} externo</span><strong>Não montado</strong><small>${escapeHTML(d.model)} • ${formatBytes(d.size)}</small></article>`).join("")}
     ${hdds.map(item => `<button type="button" class="secondary-button" data-pc-disk="${escapeHTML(item.serial || "")}">Ver atividade: ${escapeHTML(item.model || "HD")}</button>`).join("")}
+    <section class="pc-disk-activity">
+      <button type="button" class="secondary-button" data-pc-smart>Consultar saúde SMART</button>
+      <div id="pc-smart-result" aria-live="polite"></div>
+    </section>
     <section id="pc-disk-activity" class="pc-disk-activity" aria-live="polite"></section>
     <div class="pc-data-details"><strong>${escapeHTML(data.hostname || "Mini PC SASOCQ")}</strong><span>${escapeHTML(hardware.cpu?.model || data.platform || "Processador não identificado")}</span><span>${escapeHTML(disk.model || "SSD interno")} • kernel ${escapeHTML(data.kernel || "—")} • ligado há ${escapeHTML(uptimeDays.toFixed(1))} dia(s)</span></div>`;
   renderPCDiskActivity();
+  renderPCSmart();
   const updated = el("pc-data-updated");
   if (updated) updated.textContent = `Atualizado em ${formatTime(data.checked_at || Date.now() / 1000)}`;
   renderPCDataPanel();
@@ -508,11 +513,6 @@ async function loadPCResources({openDialog = false, announce = false} = {}) {
   try {
     const data = await api("/api/control/pc-resources", {signal: AbortSignal.timeout(8000)});
     renderPCResources(data);
-    if (openDialog) {
-      for (const card of selectors.pcDataContent?.querySelectorAll(".pc-resource-card[data-pc-tree]") || []) {
-        void warmPCDiskTree(card.dataset.pcTree);
-      }
-    }
     if (announce) toast("Dados atuais do PC carregados.", "success");
     return data;
   } catch (error) {
@@ -544,25 +544,74 @@ let pcTreeBusy = false;
 let pcTreeError = "";
 let pcTreeRequest = 0;
 let pcTreePath = "/";
+let pcTreeLive = false;
 const pcTreeRecent = new Map();
-const pcTreeWarming = new Set();
-async function warmPCDiskTree(path) {
-  if (pcTreeWarming.has(path)) return;
-  pcTreeWarming.add(path);
-  try {
-    while (selectors.pcDataDialog?.open && !(pcTreeBusy && pcTreePath === path)) {
-      const tree = await api(`/api/control/pc-storage-tree-status?path=${encodeURIComponent(path)}`);
-      if (!tree.pending) {
-        if (Array.isArray(tree.children) && tree.path === path) pcTreeRecent.set(path, tree);
-        break;
-      }
-      await new Promise(resolve => setTimeout(resolve, 2000));
-    }
-  } catch {
-    // Opening the disk retries through the interactive error handler.
-  } finally {
-    pcTreeWarming.delete(path);
+let pcFileDetails = null;
+let pcSmart = null;
+
+function renderPCSmart() {
+  const target = el("pc-smart-result");
+  if (!target || !pcSmart) return;
+  if (pcSmart.loading) {
+    target.textContent = "Consultando discos…";
+    return;
   }
+  if (pcSmart.error) {
+    target.textContent = pcSmart.error;
+    return;
+  }
+  target.innerHTML = `<ul>${pcSmart.devices.map(device => {
+    const status = device.passed === true ? "Sem falha indicada pelo SMART"
+      : device.passed === false ? "SMART indica falha" : "Leitura SMART indisponível";
+    const temperature = Number.isInteger(device.temperature) ? ` · ${device.temperature} °C` : "";
+    const wear = Number.isInteger(device.percentage_used) ? ` · Vida útil estimada consumida: ${device.percentage_used}%` : "";
+    const errors = Number.isInteger(device.media_errors) ? ` · Erros de mídia: ${device.media_errors}` : "";
+    return `<li><strong>${escapeHTML(device.model || device.device)}</strong> · ${status}${temperature}${wear}${errors}</li>`;
+  }).join("")}</ul><small>Leitura de ${formatTime(pcSmart.checked_at)}. Alguns gabinetes USB não repassam SMART.</small>`;
+}
+
+async function loadPCSmart() {
+  if (pcSmart?.loading) return;
+  pcSmart = {loading: true};
+  renderPCSmart();
+  try {
+    pcSmart = await api("/api/control/pc-storage-smart");
+  } catch (error) {
+    pcSmart = {error: error.message};
+  }
+  renderPCSmart();
+}
+
+function renderPCFileDetails(path, mounted = false) {
+  const button = `<button type="button" class="secondary-button" data-pc-files="${escapeHTML(path)}">${mounted ? "Ver maiores arquivos na montagem atual" : "Ver maiores arquivos"}</button>`;
+  const detail = pcFileDetails?.path === path ? pcFileDetails : null;
+  if (!detail) return button;
+  if (detail.loading) return '<p role="status">Listando arquivos desta pasta…</p>';
+  if (detail.error) return `${button}<p role="alert">${escapeHTML(detail.error)}</p>`;
+  const topSize = detail.files[0]?.allocated || 1;
+  const rows = detail.files.map(file => `<li class="storage-tree-row">
+    <span style="overflow-wrap:anywhere">${escapeHTML(file.name)}</span>
+    <b>${formatBytes(file.allocated)} em disco${file.apparent !== file.allocated ? ` · ${formatBytes(file.apparent)} tamanho lógico` : ""}</b>
+    <span aria-hidden="true" class="storage-tree-bar"><i style="width:${100 * file.allocated / topSize}%"></i></span>
+  </li>`).join("");
+  return `<section><h4>Maiores arquivos desta pasta</h4>${button}
+    ${rows ? `<ol style="padding:0;list-style:none">${rows}</ol>` : "<p>Nenhum arquivo regular encontrado nesta pasta.</p>"}
+    <small>${detail.partial ? "Leitura parcial. A lista cobre as entradas examinadas antes do limite. " : ""}${detail.skipped ? `${detail.skipped} entrada(s) indisponível(is) durante a leitura. ` : ""}Até 20 arquivos diretos, em ordem de espaço ocupado. Links físicos podem aparecer com mais de um nome.</small>
+  </section>`;
+}
+
+async function loadPCFileDetails(path) {
+  if (pcFileDetails?.loading && pcFileDetails.path === path) return;
+  const pending = {path, loading: true};
+  pcFileDetails = pending;
+  renderPCDataPanel();
+  try {
+    const detail = await api(`/api/control/pc-storage-largest-files?path=${encodeURIComponent(path)}`);
+    if (pcFileDetails === pending) pcFileDetails = {...detail, path};
+  } catch (error) {
+    if (pcFileDetails === pending) pcFileDetails = {path, error: error.message};
+  }
+  if (pcTreePath === path || pcTree?.path === path) renderPCDataPanel();
 }
 
 function pcDiskChart(path) {
@@ -571,47 +620,123 @@ function pcDiskChart(path) {
                               : (data?.volumes || []).find(v => v.path === path);
   if (!volume || !(volume.total > 0) || !Number.isFinite(volume.free)) return "";
   const free = Math.max(0, Math.min(volume.total, volume.free));
-  const used = volume.total - free;
+  const used = Number.isFinite(volume.used) ? Math.max(0, Math.min(volume.total, volume.used)) : null;
+  if (used === null) return "";
+  const reserved = Math.max(0, volume.total - used - free);
   return `<section class="pc-disk-summary"><h3>Distribuição do disco</h3><span>${escapeHTML(path)}</span>
     <div class="pc-disk-band" aria-hidden="true"><i style="width:${100 * used / volume.total}%"></i></div>
-    <p>Ocupado: ${formatBytes(used)} · Livre: ${formatBytes(free)}</p></section>`;
+    <p>Ocupado: ${formatBytes(used)} · Disponível: ${formatBytes(free)}${reserved ? " · Reserva do volume: " + formatBytes(reserved) : ""}</p>
+    <small>O uso do volume pode incluir metadados e dados fora da medição da árvore.</small></section>`;
 }
 
 function pcFolderChart(tree) {
-  if (!(tree.size > 0)) return "";
+  const total = tree.volume_chart ? (tree.volume_report ? Math.max(tree.volume_used, tree.size) : tree.volume_used) : tree.size;
+  if (!(total > 0) || tree.size > total) return "";
   const children = tree.children.filter(item => Number.isFinite(item.size) && item.size > 0).slice(0, 12);
-  if (!children.length) return "";
-  return `<div class="pc-folder-band" aria-label="Distribuição por pasta">${children.map((item, i) => {
-    const share = Math.min(100, 100 * item.size / tree.size);
-    const name = item.path.split("/").pop() || "/";
+  if (!children.length && !tree.volume_chart) return "";
+  const segments = children.map((item, i) => {
+    const share = 100 * item.size / total;
+    const name = item.label && item.browse_path ? item.label : item.path.split("/").pop() || "/";
     const label = name + " · " + formatBytes(item.size);
-    return `<button type="button" data-pc-tree="${escapeHTML(item.path)}" title="${escapeHTML(label)}" aria-label="${escapeHTML(label)}" style="width:${share}%;background:hsl(${(200+i*43)%360} 48% 39%)">${share >= 10 ? escapeHTML(name) : ""}</button>`;
-  }).join("")}</div>`;
+    return `<button type="button" data-pc-tree="${escapeHTML(item.browse_path || item.path)}" title="${escapeHTML(label)}" aria-label="${escapeHTML(label)}" style="width:${share}%;background:hsl(${(200+i*43)%360} 48% 39%)">${share >= 10 ? escapeHTML(name) : ""}</button>`;
+  });
+  if (tree.volume_chart) {
+    const others = tree.size - children.reduce((sum, item) => sum + item.size, 0);
+    const unknown = total - tree.size;
+    for (const [size, label, color] of [[others, "Outros dados medidos", "#46566a"], [unknown, "Ainda sem atribuição", "#364358"]]) {
+      if (size > 0) {
+        const share = 100 * size / total;
+        segments.push(`<span aria-label="${label} · ${formatBytes(size)}" title="${label} · ${formatBytes(size)}" style="width:${share}%;display:grid;place-items:center;min-width:0;min-height:3rem;text-align:center;overflow:hidden;background:${color}">${share >= 25 ? label : ""}</span>`);
+      }
+    }
+  }
+  return `<div class="pc-folder-band" aria-label="${tree.volume_chart ? "Distribuição do espaço ocupado no volume" : "Distribuição por pasta"}">${segments.join("")}</div>`;
 }
 
-async function openPCStorageTree(path) {
-  if (pcTreeBusy && pcTreePath === path) return;
+let pcRootAudit = null;
+
+function renderPCRootAudit(path) {
+  if (path !== "/" && path !== "/srv/sasocq-portable") return "";
+  const current = pcRootAudit?.path === path ? pcRootAudit : null;
+  const status = current?.message;
+  return `<div>
+    <button type="button" class="secondary-button" data-pc-root-audit="${escapeHTML(path)}" ${current?.running ? "disabled" : ""}>${path === "/" ? "Medir SSD completo" : "Medir HD portátil completo"}</button>
+    ${status ? `<p role="status">${escapeHTML(status)}</p>` : ""}
+  </div>`;
+}
+
+async function runPCRootAudit(path) {
+  if (pcRootAudit?.running) return;
+  const prior = pcTree?.volume_report ? pcTree.checked_at : 0;
+  const endpoint = "/api/control/pc-storage-root-audit?volume=" + encodeURIComponent(path);
+  pcRootAudit = {path, running: true, message: "Medição completa em andamento. O gráfico continua disponível durante a leitura."};
+  renderPCDataPanel();
+  try {
+    let response;
+    try {
+      await api(endpoint, {method:"POST", signal:AbortSignal.timeout(20000)});
+    } catch (error) {
+      response = await api(endpoint, {signal:AbortSignal.timeout(10000)});
+      if (!response.running && !(response.chart?.checked_at > prior)) throw error;
+    }
+    for (let i = 0; i < 130; i++) {
+      if (!selectors.pcDataDialog?.open || pcTreePath !== path) return;
+      const result = response || await api(endpoint, {signal:AbortSignal.timeout(10000)});
+      response = null;
+      if (!result.running) {
+        if (!(result.chart?.checked_at > prior)) {
+          pcRootAudit.message = result.dispatch_error || "A medição terminou sem um novo relatório.";
+          return;
+        }
+        ++pcTreeRequest;
+        pcTreeBusy = false;
+        pcTreeError = "";
+        pcTree = result.chart;
+        pcTreeRecent.set(path, pcTree);
+        pcRootAudit.message = "";
+        return;
+      }
+      await new Promise(resolve => setTimeout(resolve, 5000));
+    }
+    pcRootAudit.message = "O relatório completo ainda não está disponível.";
+  } catch (error) {
+    pcRootAudit.message = error.message;
+  } finally {
+    pcRootAudit.running = false;
+    if (pcRootAudit.message.startsWith("Medição completa em andamento")) pcRootAudit.message = "";
+    if (pcTreePath === path) renderPCDataPanel();
+  }
+}
+
+async function openPCStorageTree(path, live = false) {
+  if (pcTreeBusy && pcTreePath === path && pcTreeLive === live) return;
   pcTreePath = path;
-  pcTree = pcTreeRecent.get(path) || null;
+  pcTreeLive = live;
+  const cacheKey = live ? "live:" + path : path;
+  const recent = pcTreeRecent.get(cacheKey);
+  pcTree = recent && Date.now() - recent.checked_at * 1000 < 300000 ? recent : null;
   const sequence = ++pcTreeRequest;
   state.pcDataTab = "storage";
   pcTreeBusy = true; pcTreeError = "";
   updatePCDataTabs(); renderPCDataPanel();
   try {
     let failures = 0;
-    while (sequence === pcTreeRequest) {
+    let checks = 0;
+    while (sequence === pcTreeRequest && checks < 120) {
       try {
-        const value = await api(`/api/control/pc-storage-tree-status?path=${encodeURIComponent(path)}&preview=${!pcTree}`);
+        const value = await api(`/api/control/pc-storage-tree-status?path=${encodeURIComponent(path)}&preview=${checks === 0 || !pcTree}&live=${live}`,
+          {signal: AbortSignal.timeout(10000)});
         if (sequence !== pcTreeRequest) return;
         failures = 0;
-        if (value.pending && !pcTree && value.listing) {
+        if (value.pending && value.listing &&
+            (!pcTree || ((value.listing.volume_chart || value.listing.live_scan) && pcTree.measured_count !== value.listing.measured_count))) {
           pcTree = value.listing;
           renderPCDataPanel();
         }
         if (!value.pending) {
           if (!Array.isArray(value.children)) throw new Error("Resposta de armazenamento incompleta.");
           pcTree = value;
-          pcTreeRecent.set(path, value);
+          pcTreeRecent.set(cacheKey, value);
           if (pcTreeRecent.size > 48) pcTreeRecent.delete(pcTreeRecent.keys().next().value);
           return;
         }
@@ -620,24 +745,67 @@ async function openPCStorageTree(path) {
           || (error.status === 503 && !error.detail);
         if (!transient || ++failures >= 12) throw error;
       }
-      await new Promise(resolve => setTimeout(resolve, failures ? 3000 : 2000));
+      await new Promise(resolve => setTimeout(resolve, failures ? 3000 : (++checks === 1 ? 350 : 2000)));
     }
+    if (sequence === pcTreeRequest) throw new Error("A leitura excedeu o tempo de espera.");
   } catch (error) {
     if (sequence === pcTreeRequest) pcTreeError = "Falha ao medir " + path + ". " + error.message;
   }
   finally { if (sequence === pcTreeRequest) { pcTreeBusy = false; renderPCDataPanel(); } }
 }
 function renderPCStorageTree() {
-  if (pcTreeBusy && !pcTree) return pcDataLoading("Abrindo as pastas…");
-  if (pcTreeError && !pcTree) return `<p role="alert">${escapeHTML(pcTreeError)}</p><button type="button" data-pc-tree="${escapeHTML(pcTreePath)}">Tentar novamente</button>`;
+  if (pcTreeBusy && !pcTree) return pcDataLoading("Abrindo as pastas…") + renderPCFileDetails(pcTreePath);
+  if (pcTreeError && !pcTree) return `<p role="alert">${escapeHTML(pcTreeError)}</p><button type="button" data-pc-tree="${escapeHTML(pcTreePath)}">Tentar novamente</button>${renderPCFileDetails(pcTreePath)}`;
   if (!pcTree) return "";
   const parts = pcTree.path.split("/").filter(Boolean);
   const crumbs = ["/", ...parts.map((_, i) => "/" + parts.slice(0, i + 1).join("/"))];
   if (pcTree.preview) {
     const parent = crumbs.length > 1 ? crumbs[crumbs.length - 2] : null;
-    return `<section class="pc-storage-tree"><h3>Árvore de dados</h3><div>${parent ? `<button class="secondary-button" data-pc-tree="${escapeHTML(parent)}">Voltar</button> ` : ""}${escapeHTML(pcTree.path)}</div>${pcTreeError ? `<p role="alert">${escapeHTML(pcTreeError)} <button type="button" data-pc-tree="${escapeHTML(pcTreePath)}">Tentar novamente</button></p>` : "<p>Calculando tamanhos…</p>"}${pcTree.children.map(item => `<button type="button" class="storage-tree-row" data-pc-tree="${escapeHTML(item.path)}"><span>📁 ${escapeHTML(item.path.split("/").pop())}</span></button>`).join("")}${pcTree.truncated ? "<small>Prévia limitada a 500 pastas.</small>" : ""}</section>`;
+    return `<section class="pc-storage-tree"><h3>Árvore de dados</h3><div>${parent ? `<button class="secondary-button" data-pc-tree="${escapeHTML(parent)}">Voltar</button> ` : ""}${escapeHTML(pcTree.path)}</div>${pcTreeError ? `<p role="alert">${escapeHTML(pcTreeError)} <button type="button" data-pc-tree="${escapeHTML(pcTreePath)}">Tentar novamente</button></p>` : "<p>Calculando tamanhos…</p>"}${pcTree.children.map(item => `<button type="button" class="storage-tree-row" data-pc-tree="${escapeHTML(item.path)}"><span>📁 ${escapeHTML(item.path.split("/").pop())}</span></button>`).join("")}${pcTree.truncated ? "<small>Prévia limitada a 500 pastas.</small>" : ""}${renderPCFileDetails(pcTree.path)}</section>`;
   }
-  return `<section class="pc-storage-tree"><h3>Árvore de dados • ${formatBytes(pcTree.size)}</h3>${pcFolderChart(pcTree)}${pcTreeError ? `<p role="alert">${escapeHTML(pcTreeError)} <button type="button" data-pc-tree="${escapeHTML(pcTreePath)}">Tentar novamente</button></p>` : ""}${pcTreeBusy ? "<p>Atualizando tamanhos…</p>" : ""}<nav aria-label="Caminho da pasta">${crumbs.map(path => `<button type="button" class="secondary-button" data-pc-tree="${escapeHTML(path)}">${escapeHTML(path === "/" ? "/" : path.split("/").pop())}</button>`).join(" / ")}</nav><p>Pastas em ordem de tamanho. Clique para expandir. Barras indicam a proporção nesta pasta.</p>${pcTree.children.map((item, index) => {const percent = pcTree.size ? Math.min(100, item.size / pcTree.size * 100) : 0; return `<button type="button" class="storage-tree-row" data-pc-tree="${escapeHTML(item.path)}"><span>${index + 1}. 📁 ${escapeHTML(item.path.split("/").pop())}</span><b>${formatBytes(item.size)} • ${percent.toFixed(1)}%</b><span class="storage-tree-bar"><i style="width:${percent}%"></i></span></button>`;}).join("") || "<p>Nenhuma subpasta. O total também inclui arquivos nesta pasta.</p>"}${pcTree.truncated ? "<p>Exibindo as 500 maiores pastas.</p>" : ""}<small>Leitura somente de tamanhos, sem abrir arquivos. Outros volumes são analisados separadamente. Atualizado em ${formatTime(pcTree.checked_at)}.</small></section>`;
+  const tree = pcTree;
+  const status = pcTreeError
+    ? `<p role="alert">${escapeHTML(pcTreeError)} <button type="button" data-pc-tree="${escapeHTML(pcTreePath)}">Tentar novamente</button></p>`
+    : pcTreeBusy ? "<p>Atualizando tamanhos…</p>" : "";
+  const used = tree.volume_chart && Number.isFinite(tree.volume_used) ? tree.volume_used : null;
+  const denominator = tree.volume_report && used !== null ? Math.max(used, tree.size) : used ?? tree.size;
+  const folderStatus = tree.live_scan
+    ? `<p>${tree.measured_count} de ${tree.child_count} subpastas com dados. ${tree.partial ? "Leitura parcial por tempo ou acesso." : ""}</p>`
+    : tree.volume_report && !tree.volume_chart
+      ? (tree.partial ? "<p>Dados parciais da medição do volume.</p>" : "<p>Dados da medição completa do volume.</p>")
+      : "";
+  const coverage = used !== null
+    ? `<p><strong>${formatBytes(used)} ocupados no volume</strong> · ${formatBytes(tree.size)} atribuídos.
+      ${tree.size <= used ? `<strong>${formatBytes(used - tree.size)} ainda sem atribuição.</strong>` : "O uso mudou desde a varredura. A barra usa o total da última medição por pastas."}
+      ${tree.measured_count} de ${tree.child_count} pastas com dados.
+      ${tree.partial ? (pcTreeBusy ? "Medição em andamento." : tree.volume_report ? "Medição parcial por erros de leitura." : "Medição parcial por limite de tempo ou acesso.") : ""}</p>` : "";
+  return `<section class="pc-storage-tree">
+    <h3>Árvore de dados${tree.volume_chart ? "" : " • " + formatBytes(tree.size) + " em disco"}</h3>
+    <nav aria-label="Caminho da pasta">${crumbs.map(path => `<button type="button" class="secondary-button" data-pc-tree="${escapeHTML(path)}">${escapeHTML(path === "/" ? "/" : path.split("/").pop())}</button>`).join(" / ")}</nav>
+    ${status}${coverage}${folderStatus}${pcFolderChart(tree)}
+    ${renderPCRootAudit(tree.path)}
+    ${tree.volume_report && !tree.volume_chart && tree.live_available !== false
+      ? `<button type="button" class="secondary-button" data-pc-tree-live="${escapeHTML(tree.path)}">Medir na montagem atual</button>`
+      : ""}
+    ${tree.files_available !== false ? renderPCFileDetails(tree.path, tree.volume_report && !tree.volume_chart) : ""}
+    ${tree.volume_report && tree.live_available === false && tree.files_available === false
+      ? "<p>Pasta protegida. O relatório mostra os totais registrados para este caminho.</p>" : ""}
+    ${Number.isFinite(tree.own_bytes) && tree.audit_detail !== false ? `<p>${tree.audit_threshold ? "Arquivos e subpastas abaixo do limite do relatório" : "Arquivos e espaço da própria pasta"}: <strong>${formatBytes(tree.own_bytes)}</strong></p>` : ""}
+    ${tree.children.map(item => {
+      const measured = Number.isFinite(item.size);
+      const percent = measured && denominator ? Math.min(100, item.size / denominator * 100) : 0;
+      const name = item.path.split("/").pop();
+      return `<button type="button" class="storage-tree-row" data-pc-tree="${escapeHTML(item.browse_path || item.path)}">
+        <span>${item.browse_path ? "💽" : "📁"} ${escapeHTML(name)}${item.label ? ` <small>· ${escapeHTML(item.label)}</small>` : ""}</span>
+        <b>${measured ? formatBytes(item.size) + " • " + percent.toFixed(1) + "%" : "Sem leitura"}</b>
+        ${measured ? `<span class="storage-tree-bar"><i style="width:${percent}%"></i></span>` : ""}
+      </button>`;
+    }).join("") || (tree.volume_report ? "<p>Sem detalhamento de subpastas no relatório.</p>" : "<p>Nenhuma subpasta medida.</p>")}
+    ${tree.truncated ? `<p>Exibindo as 500 maiores pastas${Number.isFinite(tree.omitted_bytes) ? ` de ${tree.child_count}. As demais somam ${formatBytes(tree.omitted_bytes)}` : ""}.</p>` : ""}
+    <small>Medição de ${formatTime(tree.checked_at)}${tree.scan_root && tree.scan_root !== tree.path ? ` na leitura de ${escapeHTML(tree.scan_root)}` : ""}.
+    ${tree.volume_report ? "A leitura do volume inclui dados encobertos por montagens." + (tree.audit_threshold ? ` O relatório detalha até ${tree.audit_depth || 4} níveis e lista pastas com pelo menos ${tree.audit_min_mb || 4} MB.` : "") : "Outros volumes ficam fora da soma."}
+    Arquivos com múltiplos links físicos são contabilizados uma vez por leitura.</small>
+  </section>`;
 }
 
 function renderPCStorage() {
@@ -1346,7 +1514,7 @@ async function authenticatePairedDevice(credential) {
   return result.session;
 }
 
-async function beginMicrosoftAuthentication(session, stepUp = false) {
+async function beginMicrosoftAuthentication(session, stepUp = false, beforeRedirect) {
   if (!session?.csrf) throw new Error("Sessão local indisponível para iniciar o Microsoft Authenticator.");
   const response = await fetch(stepUp ? "/api/auth/entra/step-up" : "/api/auth/entra/start", {
     method:"POST",
@@ -1358,6 +1526,7 @@ async function beginMicrosoftAuthentication(session, stepUp = false) {
     const detail = data?.detail;
     throw new Error(typeof detail === "string" ? detail : detail?.message || "Não foi possível abrir o Microsoft Authenticator.");
   }
+  beforeRedirect?.(session);
   sessionStorage.setItem("clc-entra-return", stepUp ? "step-up" : "login");
   window.location.assign(data.url);
 }
@@ -1371,6 +1540,7 @@ function processEntraReturn() {
   if (result === "ok") toast("Identidade confirmada no Microsoft Authenticator.", "success");
   else toast(params.get("message") || "A autenticação Microsoft não foi concluída.", "error");
   sessionStorage.removeItem("clc-entra-return");
+  return result;
 }
 
 async function establishSession() {
@@ -1423,7 +1593,7 @@ async function establishSession() {
   return null;
 }
 
-async function api(path, options = {}) {
+async function api(path, options = {}, onEntraStepUp) {
   const method = (options.method || "GET").toUpperCase();
   const headers = new Headers(options.headers || {});
   if (options.body && !(options.body instanceof FormData) && !(options.body instanceof Blob)) headers.set("Content-Type", "application/json");
@@ -1441,9 +1611,9 @@ async function api(path, options = {}) {
     await beginMicrosoftAuthentication(session, false);
     throw new Error("Redirecionando para o Microsoft Authenticator…");
   }
-  if (response.status === 428 && detail?.code === "entra_step_up_required" && !isAuthEndpoint) {
+  if (response.status === 428 && detail?.code === "entra_step_up_required" && !isAuthEndpoint && onEntraStepUp !== false) {
     const session = state.session || await establishSession();
-    await beginMicrosoftAuthentication(session, true);
+    await beginMicrosoftAuthentication(session, true, onEntraStepUp);
     throw new Error("Confirmação forte solicitada no Microsoft Authenticator.");
   }
   if (response.status === 401 && detail?.code === "cloudflare_reauth_required" && !isAuthEndpoint) {
@@ -1452,7 +1622,7 @@ async function api(path, options = {}) {
   }
   if (response.status === 401 && !isAuthEndpoint && !options._retried) {
     await renewSession();
-    return api(path, {...options, _retried:true});
+    return api(path, {...options, _retried:true}, onEntraStepUp);
   }
   if (!response.ok) {
     const error = new Error(readableApiError(detail, response.status));
@@ -1585,7 +1755,7 @@ function composerDraftText() {
 }
 
 function currentComposerDraft(context = state.composerDraftContext) {
-  if (!context) return null;
+  if (!context?.project_id) return null;
   const key = composerDraftKey(context);
   if (state.composerDraftStorageFailures.has(key)) return state.composerDrafts.get(key) || null;
   try {
@@ -1612,10 +1782,17 @@ function writeComposerDraft(draft) {
 function persistComposerDraft() {
   // Before initialization there is no owner; never overwrite a saved draft.
   if (!state.composerDraftContext) {
-    if (!composerDraftText()) return null;
+    if (!state.activeProject || !composerDraftText()) return null;
     state.composerDraftContext = {project_id:String(state.activeProject?.id || ""), thread_id:String(state.activeThreadId || "")};
   }
   const context = state.composerDraftContext;
+  if (!context.project_id) {
+    if (composerDraftText()) {
+      selectors.prompt.value = "";
+      autoResizePrompt();
+    }
+    return null;
+  }
   const text = composerDraftText().slice(0, 200000);
   const previous = currentComposerDraft(context);
   if (!text) {
@@ -1733,6 +1910,7 @@ function finishDeferredSystemUpdateReload() {
 }
 
 async function refreshUpdateControl() {
+  const requestStartedAt = Date.now();
   const button = el("system-update");
   if (!button) return null;
   const previousRollout = state.systemUpdate;
@@ -1762,6 +1940,10 @@ async function refreshUpdateControl() {
     const pending = Boolean(rollout.available && rollout.pending);
     const pendingCount = Math.max(0, Number(rollout.pending_count || (pending ? 1 : 0)));
     const blockers = Array.isArray(rollout.blocking_conversations) ? rollout.blocking_conversations : [];
+    if (rollout.source !== "static" && Number.isInteger(rollout.active_turns)
+        && rollout.active_turns === blockers.length && Array.isArray(rollout.blocking_conversations)) {
+      syncConversationRuntimeSnapshot(blockers, requestStartedAt);
+    }
     state.systemUpdate = rollout;
     state.systemUpdateAutomatic = rollout.source === "static" && rollout.activation_mode !== "rolling"
       ? localStorage.getItem(SYSTEM_UPDATE_AUTOMATIC_KEY) !== "false"
@@ -3520,6 +3702,7 @@ async function enrichActiveThreadExecution(project, threads) {
 }
 
 async function loadThreads() {
+  state.conversationListRefreshedAt = Date.now();
   const generation = ++state.threadLoadGeneration;
   const projects = state.activeProject ? [state.activeProject] : [...state.projects];
   const results = projects.map(project => state.projectThreads.get(project.id) || []);
@@ -3558,15 +3741,42 @@ async function loadThreads() {
             _projectKind:project.kind,
           };
         });
+        if (!state.archivedThreads && state.conversationRuntimeBlockers) {
+          const workspace = project.kind === "system" ? "system" : "project:" + project.id;
+          const known = new Set(threads.map(thread => thread.id));
+          for (const execution of state.conversationRuntimeBlockers) {
+            if (execution.workspace !== workspace || known.has(execution.thread_id)) continue;
+            try {
+              const detail = await api(`/api/threads/${encodeURIComponent(execution.thread_id)}?project_id=${encodeURIComponent(project.id)}&item_limit=20`);
+              if (generation !== state.threadLoadGeneration) return;
+              const summary = detail.thread;
+              if (!summary || summary.archived) continue;
+              const {turns, ...compact} = summary;
+              threads.push({...compact, _projectId:project.id, _projectName:project.name, _projectKind:project.kind});
+              known.add(execution.thread_id);
+            } catch (error) { console.warn("Resumo de conversa ativa indisponível", error); }
+          }
+        }
         if (!state.archivedThreads) {
   const fresh = new Map(threads.map(row => [row.id, row]));
   for (const cached of state.projectThreads.get(project.id) || []) {
     const current = fresh.get(cached.id);
-    if (current) current._recentActivityAt = cached._recentActivityAt;
+    if (current) {
+      current._recentActivityAt = cached._recentActivityAt;
+      if (current.status?.type === "notLoaded" && cached.status?.type === "active"
+          && state.conversationRuntimeBlockers?.some(row => row.thread_id === current.id)) {
+        current.status = cached.status;
+      }
+      if (cached._runtimeStatusAt >= requestStartedAt) {
+        current.status = cached.status;
+        current._runtimeStatusAt = cached._runtimeStatusAt;
+      }
+    }
     else if (cached._recentActivityAt >= requestStartedAt) threads.push(cached);
   }
   threads.sort((a,b) => threadActivityTimestamp(b) - threadActivityTimestamp(a));
 }
+        for (const thread of threads) applyConversationRuntimeSnapshot(thread);
         await enrichActiveThreadExecution(project, threads);
         if (generation !== state.threadLoadGeneration) return;
         state.projectThreads.set(project.id, threads);
@@ -3609,9 +3819,61 @@ function publishCachedThreadSummaries(projects = state.activeProject ? [state.ac
 
 function threadActivityTimestamp(thread) {
   const timing = thread.clc?.execution_timing || {};
+  const lifecycleAt = Math.max(0, ...[thread._recentActivityAt,
+    timing.active_started_at, timing.last_activity_at].map(epochMilliseconds));
+  if (lifecycleAt) return lifecycleAt;
   return Math.max(0, ...[thread.createdAt, thread.updatedAt, thread.startedAt,
     thread.completedAt, thread.finishedAt, thread._recentActivityAt,
     timing.active_started_at, timing.last_activity_at].map(epochMilliseconds));
+}
+
+function scheduleConversationListRefresh(delay = 500) {
+  if (state.conversationListRefreshTimer || state.conversationListRefreshPromise) return;
+  state.conversationListRefreshTimer = setTimeout(() => {
+    state.conversationListRefreshTimer = null;
+    state.conversationListRefreshPromise = loadThreads().catch(console.error).finally(() => {
+      state.conversationListRefreshPromise = null;
+    });
+  }, delay);
+}
+
+function applyConversationRuntimeSnapshot(thread) {
+  const blockers = state.conversationRuntimeBlockers;
+  const observedAt = state.conversationRuntimeObservedAt;
+  if (!blockers || !observedAt || thread._runtimeStatusAt > observedAt) return false;
+  const execution = blockers.find(row => row.thread_id === thread.id);
+  if (execution && !bridgeMatchesThread(execution.workspace, thread)) return false;
+  if (execution) {
+    clearThreadTerminalStatus(thread.id);
+    if (thread.status?.type === "active") return false;
+    thread.status = {type:"active", activeFlags:[]};
+    return true;
+  }
+  if (thread.status?.type !== "active") return false;
+  thread.status = {type:"idle"};
+  return true;
+}
+
+function syncConversationRuntimeSnapshot(blockers, requestStartedAt) {
+  if (requestStartedAt < (state.conversationRuntimeObservedAt || 0)) return;
+  if (!Array.isArray(blockers) || blockers.some(row => !row?.thread_id || !row?.workspace)) return;
+  const active = new Map(blockers.map(row => [row.thread_id, row]));
+  if (active.size !== blockers.length) return;
+  state.conversationRuntimeBlockers = blockers;
+  state.conversationRuntimeObservedAt = requestStartedAt;
+  const signature = JSON.stringify(blockers.map(row => [row.workspace, row.thread_id, row.turn_id]).sort());
+  const needsRefresh = signature !== state.conversationRuntimeSignature
+    || Date.now() - (state.conversationListRefreshedAt || 0) >= 30000;
+  state.conversationRuntimeSignature = signature;
+  let changed = false;
+  const rows = new Set([...state.threads, ...Array.from(state.projectThreads.values()).flat(),
+    ...state.threadDetails.values()]);
+  for (const thread of rows) {
+    if (!thread?.id || thread._runtimeStatusAt > requestStartedAt) continue;
+    changed = applyConversationRuntimeSnapshot(thread) || changed;
+  }
+  if (changed) { persistThreadSummaryCache(); renderProjects(); renderThreads(); }
+  if (needsRefresh && !state.archivedThreads) scheduleConversationListRefresh();
 }
 
 function rememberRecentActivity(project, threadId, at, summary = {}) {
@@ -3811,6 +4073,7 @@ function updateThreadRuntimeStatus(threadId, status) {
     if (!thread || thread.id !== threadId || seen.has(thread)) return;
     seen.add(thread);
     thread.status = status;
+    thread._runtimeStatusAt = Date.now();
     changed = true;
   };
   for (const threads of state.projectThreads.values()) {
@@ -3910,7 +4173,7 @@ function groupCompletedTurnActivities(items) {
   const output = [];
   state.historyActivityGroups = new Map();
   for (const item of items) {
-    if (!item._historyTurnComplete || !item._historyTurnId || item._historyFinal || isUserMessageItem(item) || item.type === "error") {
+    if (!item._historyTurnComplete || !item._historyTurnId || item._historyFinal || item.type === "plan" || isUserMessageItem(item) || item.type === "error") {
       output.push(item);
       continue;
     }
@@ -4315,7 +4578,7 @@ function requestProgressHTML(thread) {
   const activity = live && live.turn === currentTurn ? live : {};
   const note = activity.note || (meta.progress_note?.turn_id === currentTurn ? meta.progress_note?.text : "");
   const signals = (activity.action ? `<span class="request-step">${escapeHTML(activity.action)}</span>` : "")
-    + (note ? `<span class="request-step"><b>Último relato</b> ${escapeHTML(note)}</span>` : "");
+    + (note ? `<span class="request-step request-last-report"><b>Último relato</b> ${escapeHTML(note)}</span>` : "");
   const counts = measured ? plan : prior?.total ? prior : null;
   if (counts) {
     const [finished, amount, label] = counts.partial || [];
@@ -5147,7 +5410,56 @@ function deferConversationRenderUntilScrollStops() {
   state.conversationRenderTimer = setTimeout(renderWhenIdle, delay);
 }
 
+const COMPOSER_PREDICTIONS_KEY = "dex.composer-predictions.enabled";
+let composerPrediction = null;
+
+function renderComposerPrediction() {
+  const option = el("composer-predictions-select");
+  const button = el("accept-composer-prediction");
+  const prompt = selectors.prompt;
+  const sameView = composerPrediction?.view === state.conversationViewGeneration
+    && composerPrediction.threadId === state.activeThreadId;
+  if (!sameView || option.value !== "on" || prompt.value || executionIsActive()
+      || pendingUserAction() || (state.references || []).length) composerPrediction = null;
+  const suggestion = composerPrediction?.text || "";
+  prompt.placeholder = suggestion || (state.activeProject
+    ? "Converse com o Codex…" : "Selecione um projeto para iniciar uma conversa");
+  prompt.classList.toggle("has-composer-prediction", Boolean(suggestion));
+  button.hidden = !suggestion;
+  button.title = suggestion;
+  button.setAttribute("aria-label", suggestion ? `Inserir sugestão no rascunho: ${suggestion}` : "Inserir sugestão no rascunho");
+}
+
+async function predictComposerMessage(turnId) {
+  if (!turnId || !state.activeProject || !state.activeThreadId || composerPrediction?.turnId === turnId) return;
+  const prediction = {turnId, threadId:state.activeThreadId, view:state.conversationViewGeneration};
+  composerPrediction = prediction;
+  renderComposerPrediction();
+  if (composerPrediction !== prediction) return;
+
+  const query = new URLSearchParams({project_id:state.activeProject.id, turn_id:turnId});
+  try {
+    const result = await api(`/api/threads/${encodeURIComponent(prediction.threadId)}/composer-prediction?${query}`, {method:"POST"});
+    if (composerPrediction === prediction && typeof result.suggestion === "string") {
+      prediction.text = result.suggestion;
+      renderComposerPrediction();
+    }
+  } catch {
+    if (composerPrediction === prediction) composerPrediction = null;
+  }
+}
+
+function acceptComposerPrediction() {
+  renderComposerPrediction();
+  const suggestion = composerPrediction?.text;
+  if (!suggestion) return false;
+  composerPrediction = null;
+  window.dexSetPrompt(suggestion);
+  return true;
+}
+
 function renderMessages() {
+  renderComposerPrediction();
   window.DexConversationWorkspace?.syncVisibility();
   syncConversationScrollAnchoring();
   if (!state.conversationAutoFollow && Date.now() < state.conversationScrollInteractionUntil) {
@@ -5248,7 +5560,7 @@ function setConversationContextUI() {
   const hasProject = Boolean(state.activeProject);
   selectors.prompt.disabled = !hasProject;
   selectors.send.disabled = !hasProject;
-  selectors.prompt.placeholder = hasProject ? "Converse com o Codex…" : "Selecione um projeto para iniciar uma conversa";
+  renderComposerPrediction();
 }
 
 function addLocalUserMessage(text, references = []) {
@@ -5420,6 +5732,7 @@ function connectEvents() {
   socket.addEventListener("open", () => {
     state.socketRetry = 0;
     selectors.connectionLabel.textContent = state.identity === "localhost" ? "Acesso local" : state.identity;
+    scheduleConversationListRefresh();
   });
   socket.addEventListener("message", event => {
     try { handleEvent(JSON.parse(event.data)); } catch (error) { console.error(error); }
@@ -5722,6 +6035,7 @@ function handleEvent(event) {
       }
       updateRunningUI();
       if (["failed", "error"].includes(String(params.turn?.status || "").toLowerCase()) || params.turn?.error) setStatus("error", "Processo encerrado");
+      if (params.turn?.status === "completed" && !params.turn.error) void predictComposerMessage(params.turn.id);
       addActivity(method, params.turn?.status || "concluído");
       loadThreads();
       loadRateLimits(workspaceGroup(rawWorkspace));
@@ -6217,7 +6531,8 @@ function credentialElicitationHTML(approval) {
   const site = message[1] || "este site";
   const purpose = message.slice(2).join(" ") || (paymentCard ? "Preencher dados de pagamento" : "Concluir autenticação");
   const previewUrl = String(params.previewUrl || "");
-  const rememberAvailable = !paymentCard && params.rememberAvailable === true;
+  const rdpProfile = params.rdpProfileCredential === true;
+  const rememberAvailable = !rdpProfile && !paymentCard && params.rememberAvailable === true;
   const fields = [
     ["login", "text", "username", "Login"],
     ["password", "password", "current-password", "Senha"],
@@ -6237,7 +6552,7 @@ function credentialElicitationHTML(approval) {
   return `<div class="credential-elicitation" role="group" aria-label="${paymentCard ? "Dados de pagamento protegidos" : "Credenciais protegidas"}">
     <div class="credential-security-head"><span aria-hidden="true">◆</span><div><strong>${escapeHTML(site)}</strong><small>${escapeHTML(purpose)}</small></div></div>
     ${previewUrl ? `<figure class="credential-page-preview"><img src="${escapeHTML(previewUrl)}" alt="Prévia da página de login em ${escapeHTML(site)}"><figcaption>Confira a página e o endereço antes de continuar.</figcaption></figure>` : ""}
-    <p>${paymentCard ? "Digite aqui sem abrir o navegador remoto. Os valores serão usados uma única vez apenas para preencher a página; nenhuma compra será confirmada automaticamente e nada aparecerá para o Codex ou no histórico." : rememberAvailable ? "Digite aqui sem abrir o navegador remoto. Login e senha podem ficar criptografados pelo TPM deste mini PC e serão reutilizados somente neste endereço; nada aparecerá para o Codex ou no histórico. Códigos temporários nunca são salvos." : "Digite aqui sem abrir o navegador remoto. Esta página não apresentou uma origem HTTPS verificável, então os valores serão usados uma única vez e não aparecerão para o Codex nem no histórico."}</p>
+    <p>${rdpProfile ? "A senha ficará no cofre protegido deste perfil. O cadastro não altera a senha do Ubuntu nem a configuração do LG." : paymentCard ? "Digite aqui sem abrir o navegador remoto. Os valores serão usados uma única vez apenas para preencher a página; nenhuma compra será confirmada automaticamente e nada aparecerá para o Codex ou no histórico." : rememberAvailable ? "Digite aqui sem abrir o navegador remoto. Login e senha podem ficar criptografados pelo TPM deste mini PC e serão reutilizados somente neste endereço; nada aparecerá para o Codex ou no histórico. Códigos temporários nunca são salvos." : "Digite aqui sem abrir o navegador remoto. Esta página não apresentou uma origem HTTPS verificável, então os valores serão usados uma única vez e não aparecerão para o Codex nem no histórico."}</p>
     <div class="credential-fields${paymentCard ? " payment-card-fields" : ""}">${fields}</div>
     ${rememberAvailable ? '<label class="credential-remember"><input type="checkbox" data-credential-remember checked><span>Salvar login e senha com proteção do host e do TPM para reutilizar neste endereço</span></label>' : ""}
   </div>`;
@@ -6609,7 +6924,7 @@ async function respondApproval(key, action, options = {}) {
     if (!options.automatic) {
       const paymentCard = String(approval.params?.message || "").startsWith("SASOCQ_PAYMENT_CARD\n");
       const rememberRequested = Boolean(payload.result?.remember);
-      toast(action === "submit-credentials" ? (paymentCard ? "Cartão encaminhado com segurança; confirme o pagamento separadamente." : rememberRequested && response?.saved ? "Credenciais salvas no cofre e encaminhadas com segurança." : rememberRequested ? "Credenciais encaminhadas, mas não puderam ser salvas no cofre." : "Credenciais encaminhadas com segurança.") : ["submit-user-input", "submit-elicitation-form"].includes(action) ? "Resposta enviada." : action.startsWith("accept") || action.startsWith("grant") ? (["grant-all", "acceptForSession", "accept-all-elicitation"].includes(action) ? "Este tipo foi aprovado para a conversa." : "Operação aprovada.") : "Operação recusada.", action === "submit-credentials" && rememberRequested && !response?.saved ? "error" : undefined);
+      toast(action === "submit-credentials" ? (approval.params?.rdpProfileCredential && response?.saved ? "Senha cadastrada no cofre do perfil." : paymentCard ? "Cartão encaminhado com segurança; confirme o pagamento separadamente." : rememberRequested && response?.saved ? "Credenciais salvas no cofre e encaminhadas com segurança." : rememberRequested ? "Credenciais encaminhadas, mas não puderam ser salvas no cofre." : "Credenciais encaminhadas com segurança.") : ["submit-user-input", "submit-elicitation-form"].includes(action) ? "Resposta enviada." : action.startsWith("accept") || action.startsWith("grant") ? (["grant-all", "acceptForSession", "accept-all-elicitation"].includes(action) ? "Este tipo foi aprovado para a conversa." : "Operação aprovada.") : "Operação recusada.", action === "submit-credentials" && rememberRequested && !response?.saved ? "error" : undefined);
     }
   } catch (error) { toast(error.message, "error"); }
 }
@@ -6980,7 +7295,7 @@ function renderSettings(data) {
         <article class="maintenance-card"><h3>Disco externo de jogos</h3><p>${gameStorage.healthy ? `Pronto em ${escapeHTML(gameStorage.mountpoint || "/srv/games")}` : escapeHTML(gameStorage.message || "Conecte um SSD/HD externo")}</p><span class="value">${gameStorage.healthy ? `${formatBytes(gameStorage.usage?.free)} livres • UUID ${escapeHTML(gameStorage.uuid || "")}` : `${(gameStorage.candidates || []).length} disco(s) externo(s) detectado(s)`}</span><div class="card-actions"><button class="secondary-button" data-settings-action="game-storage-ensure" ${!control.available ? "disabled" : ""}>Verificar/montar</button><button class="primary-button" data-settings-action="game-storage-adopt" ${!control.available || !(gameStorage.candidates || []).some(d => (d.partitions || []).some(p => p.uuid)) ? "disabled" : ""}>Usar volume existente</button><button class="danger-button" data-settings-action="game-storage-prepare" ${!control.available || !(gameStorage.candidates || []).length ? "disabled" : ""}>Formatar disco externo</button></div></article>
         <article class="maintenance-card"><h3>Emuladores e biblioteca universal</h3><p>${emulation.ready ? `${escapeHTML(emulation.count || 0)} jogo(s) emulado(s) indexado(s)` : escapeHTML(emulation.message || "Aguardando armazenamento externo")}</p><span class="value">RetroArch, mGBA, Dolphin, PCSX2, RPCS3, PPSSPP, Cemu e adaptador Switch fornecido pelo usuário; nenhum ROM/firmware/chave proprietário é incluído.</span><div class="card-actions"><button class="primary-button" data-settings-action="emulation-install" ${!control.available || !gameStorage.healthy ? "disabled" : ""}>Instalar/atualizar emuladores</button><button class="secondary-button" data-settings-action="emulation-scan" ${!control.available || !gameStorage.healthy ? "disabled" : ""}>Indexar e enviar ao Steam</button><button class="secondary-button" data-settings-action="steam-sync-library" ${!control.available || !gameStorage.healthy ? "disabled" : ""}>Sincronizar tudo</button></div></article>
         <article class="maintenance-card"><h3>Codex Workers</h3><p>${workers.running || workers.processes?.length ? "Projetos em execução isolada" : "Nenhum worker pesado ativo"}</p><span class="value">Projetos administram a VM e sasocq.com; host permanece no Control Plane.</span><div class="card-actions"><button class="secondary-button" data-settings-action="workers-resume" ${!control.available ? "disabled" : ""}>Retomar</button><button class="secondary-button" data-settings-action="workers-pause" ${!control.available ? "disabled" : ""}>Pausar</button><button class="danger-button" data-settings-action="workers-stop" ${!control.available ? "disabled" : ""}>Encerrar</button></div></article>
-        <article class="maintenance-card"><h3>Backup e recuperação</h3><p>${backupDestination}</p><span class="value">Backup integral diário e imagem consistente da VM • última execução ${escapeHTML(backupStatus)} • restauração isolada ${control.backup?.status === "complete" ? "validada" : "pendente"} • recovery local ${recovery.available ? "pronto" : "requer pendrive"}</span><div class="cloud-form"><label class="field-label">Pasta escolhida para os backups no OneDrive<input id="backup-cloud-remote-path" type="text" value="${escapeHTML(backupCloud.remote_path || DEFAULT_BACKUP_REMOTE_PATH)}" readonly aria-readonly="true"><small>Use o explorador abaixo para alterar o destino. Atual: OneDrive / ${escapeHTML(backupCloud.remote_path || DEFAULT_BACKUP_REMOTE_PATH)}</small></label></div>${backupCloud.session?.question ? `<div class="cloud-form"><label class="field-label">${escapeHTML(backupCloud.session.question.Name || "Resposta")}${backupCloud.session.question.Examples?.length ? `<select id="backup-cloud-question-answer">${backupCloud.session.question.Examples.map(item => `<option value="${escapeHTML(item.Value)}">${escapeHTML(item.Help || item.Value)}</option>`).join("")}</select>` : `<input id="backup-cloud-question-answer" type="${backupCloud.session.question.IsPassword ? "password" : "text"}" value="${escapeHTML(backupCloud.session.question.Default ?? "")}" autocomplete="off">`}</label></div>` : ""}<div class="card-actions">${!backupCloud.installed ? `<button class="secondary-button" data-settings-action="backup-cloud-install" ${!local ? "disabled" : ""}>Instalar suporte</button>` : ""}${!backupCloud.configured && !backupCloud.session?.question ? '<button class="secondary-button" data-settings-action="backup-cloud-connect">Conectar OneDrive opcional</button>' : ""}${backupCloud.session?.question ? '<button class="primary-button" data-settings-action="backup-cloud-answer">Continuar login</button>' : ""}${backupCloud.configured ? '<button class="primary-button" data-settings-action="backup-cloud-browse">Abrir pastas do OneDrive</button>' : ""}<button class="primary-button" data-settings-action="backup-run" ${!control.available || !backupReady ? "disabled" : ""}>Executar backup</button><button class="secondary-button" data-settings-action="backup-restore" ${!control.available || !backupReady ? "disabled" : ""}>Restaurar servidor</button><button class="secondary-button" data-settings-action="recovery-prepare" ${!control.available ? "disabled" : ""}>Atualizar recovery local</button><button class="secondary-button" data-settings-action="recovery-repair" ${!control.available ? "disabled" : ""}>Reparar Ubuntu</button><button class="secondary-button" data-settings-action="recovery-reapply" ${!control.available ? "disabled" : ""}>Reaplicar configuração</button><button class="danger-button" data-settings-action="recovery-factory-reset" ${!control.available || !recovery.available ? "disabled" : ""}>Restaurar este PC</button><button class="secondary-button" data-settings-action="recovery-export" ${!control.available ? "disabled" : ""}>Exportar credenciais de emergência</button><button class="secondary-button" data-settings-action="provision-run" ${!control.available ? "disabled" : ""}>Verificar configuração</button></div></article>
+        <article class="maintenance-card"><h3>Backup e recuperação</h3><p>${backupDestination}</p><span class="value">Backup integral diário e imagem consistente da VM • última execução ${escapeHTML(backupStatus)} • restauração isolada ${control.backup?.status === "complete" ? "validada" : "pendente"} • recovery local ${recovery.available ? "pronto" : "requer pendrive"}</span><div class="cloud-form"><label class="field-label">Pasta escolhida para os backups no OneDrive<input id="backup-cloud-remote-path" type="text" value="${escapeHTML(backupCloud.remote_path || DEFAULT_BACKUP_REMOTE_PATH)}" readonly aria-readonly="true"><small>Use o explorador abaixo para alterar o destino. Atual: OneDrive / ${escapeHTML(backupCloud.remote_path || DEFAULT_BACKUP_REMOTE_PATH)}</small></label></div>${backupCloud.session?.question ? `<div class="cloud-form"><label class="field-label">${escapeHTML(backupCloud.session.question.Name || "Resposta")}${backupCloud.session.question.Examples?.length ? `<select id="backup-cloud-question-answer">${backupCloud.session.question.Examples.map(item => `<option value="${escapeHTML(item.Value)}">${escapeHTML(item.Help || item.Value)}</option>`).join("")}</select>` : `<input id="backup-cloud-question-answer" type="${backupCloud.session.question.IsPassword ? "password" : "text"}" value="${escapeHTML(backupCloud.session.question.Default ?? "")}" autocomplete="off">`}</label></div>` : ""}<div class="card-actions">${!backupCloud.installed ? `<button class="secondary-button" data-settings-action="backup-cloud-install" ${!local ? "disabled" : ""}>Instalar suporte</button>` : ""}${!backupCloud.configured && !backupCloud.session?.question ? '<button class="secondary-button" data-settings-action="backup-cloud-connect">Conectar OneDrive opcional</button>' : ""}${backupCloud.session?.question ? '<button class="primary-button" data-settings-action="backup-cloud-answer">Continuar login</button>' : ""}${backupCloud.configured ? '<button class="primary-button" data-settings-action="backup-cloud-browse">Abrir pastas do OneDrive</button>' : ""}<button class="primary-button" data-settings-action="backup-run" ${!control.available || !backupReady ? "disabled" : ""}>Executar backup</button><button class="secondary-button" data-settings-action="backup-cleanup-review" ${!control.available ? "disabled" : ""}>Revisar limpeza do OneDrive</button><button class="secondary-button" data-settings-action="backup-restore" ${!control.available || !backupReady ? "disabled" : ""}>Restaurar servidor</button><button class="secondary-button" data-settings-action="recovery-prepare" ${!control.available ? "disabled" : ""}>Atualizar recovery local</button><button class="secondary-button" data-settings-action="recovery-repair" ${!control.available ? "disabled" : ""}>Reparar Ubuntu</button><button class="secondary-button" data-settings-action="recovery-reapply" ${!control.available ? "disabled" : ""}>Reaplicar configuração</button><button class="danger-button" data-settings-action="recovery-factory-reset" ${!control.available || !recovery.available ? "disabled" : ""}>Restaurar este PC</button><button class="secondary-button" data-settings-action="recovery-export" ${!control.available ? "disabled" : ""}>Exportar credenciais de emergência</button><button class="secondary-button" data-settings-action="provision-run" ${!control.available ? "disabled" : ""}>Verificar configuração</button></div></article>
         <article class="maintenance-card"><h3>Proteção de energia e telas físicas</h3><p>${powerPolicy.installed ? "Jogos, Desktop e workers não podem desligar, reiniciar nem suspender o host" : "Política de energia precisa ser aplicada"}</p><span class="value">Controle físico: Desktop ${physical.desktop?.available ? "disponível" : "indisponível"} • HDMI/Jogos ${physical.jogos?.available ? "disponível" : "indisponível"}</span><div class="card-actions"><button class="primary-button" data-settings-action="power-policy-install" ${!control.available || powerPolicy.installed ? "disabled" : ""}>Aplicar proteção</button><button class="secondary-button" data-settings-action="remote-physical-desktop" ${!physical.desktop?.available ? "disabled" : ""}>Controlar Desktop</button><button class="secondary-button" data-settings-action="remote-physical-games" ${!physical.jogos?.available ? "disabled" : ""}>Controlar HDMI/Steam</button></div></article>
         <article class="maintenance-card"><h3>Administração integral do host</h3><p>${hostAdmin.full_host_administration ? "Disponível ao Codex do Sistema por argv auditado, leitura e escrita atômica" : "Indisponível"}</p><span class="value">Sem shell root remoto persistente; ações destrutivas exigem nova autenticação Microsoft.</span></article>
         <article class="maintenance-card"><h3>Login Ubuntu pelo Authenticator</h3><p>${authd.configured ? `Configurado para ${escapeHTML(authd.configuration?.owner_email || "identidade Microsoft")}` : authd.available ? "authd instalado; falta vincular o aplicativo Microsoft Entra" : "Preparar login Microsoft no Ubuntu"}</p><span class="value">Conta de administração e conta(s) OneDrive permanecem independentes. A conta da área de trabalho não recebe sudo.</span><div class="cloud-form"><label class="field-label">Tenant/Directory ID<input id="authd-tenant-id" value="${escapeHTML(authd.configuration?.issuer?.match(/microsoftonline\.com\/([^/]+)/)?.[1] || state.lastStatus?.security?.entra?.tenant || "")}" autocomplete="off" placeholder="Directory (tenant) ID"></label><label class="field-label">Client ID do authd<input id="authd-client-id" value="${escapeHTML(authd.configuration?.client_id || state.lastStatus?.security?.entra?.client_id || "")}" autocomplete="off" placeholder="Application (client) ID"></label><label class="field-label full">E-mail proprietário<input id="authd-owner-email" value="${escapeHTML(authd.configuration?.owner_email || state.session?.entra?.email || "")}" autocomplete="email" placeholder="usuario@dominio.com"></label><label class="check-row"><input id="authd-register-device" type="checkbox" ${authd.configuration?.register_device ? "checked" : ""}><span>Registrar o mini PC no Microsoft Entra quando permitido pelo tenant</span></label></div><div class="card-actions"><button class="secondary-button" data-settings-action="authd-prepare" ${!control.available ? "disabled" : ""}>Instalar/preparar</button><button class="primary-button" data-settings-action="authd-configure" ${!control.available ? "disabled" : ""}>Vincular login Ubuntu</button></div></article>
@@ -7246,6 +7561,130 @@ function chooseIndexed(title, values, formatter) {
   return values[index];
 }
 
+const backupApprovalEndpoint = "/api/control/backup-cleanup/approval";
+let backupCleanupReviewBusy = false;
+
+function backupApprovalRequest(operation, values = {}) {
+  return api(backupApprovalEndpoint, {
+    method: "POST",
+    body: JSON.stringify({operation, ...values}),
+  }, false);
+}
+
+function backupApprovalDecode(value) {
+  return Uint8Array.from(atob(value.replace(/-/g, "+").replace(/_/g, "/")), character => character.charCodeAt(0));
+}
+
+function backupApprovalEncode(value) {
+  return btoa(Array.from(new Uint8Array(value), byte => String.fromCharCode(byte)).join(""))
+    .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function backupPasskey(operation, hash) {
+  if (!window.PublicKeyCredential || !navigator.credentials) {
+    throw new Error("Abra o endereço público do Dex em um navegador com suporte a chaves de acesso.");
+  }
+  const enroll = operation === "enroll";
+  const values = enroll ? {hash} : {hash, confirmation: "CONFIRMAR"};
+  const {ticket, publicKey} = await backupApprovalRequest(operation + "-start", values);
+  const options = {...publicKey, challenge: backupApprovalDecode(publicKey.challenge)};
+  if (enroll) {
+    options.user = {...publicKey.user, id: backupApprovalDecode(publicKey.user.id)};
+    options.excludeCredentials = (publicKey.excludeCredentials || []).map(item => ({...item, id: backupApprovalDecode(item.id)}));
+  } else {
+    options.allowCredentials = publicKey.allowCredentials.map(item => ({...item, id: backupApprovalDecode(item.id)}));
+  }
+  const credential = await (enroll ? navigator.credentials.create({publicKey: options}) :
+    navigator.credentials.get({publicKey: options}));
+  if (!credential) throw new Error("Confirmação cancelada.");
+  const response = {clientDataJSON: backupApprovalEncode(credential.response.clientDataJSON)};
+  if (enroll) {
+    response.attestationObject = backupApprovalEncode(credential.response.attestationObject);
+  } else {
+    response.authenticatorData = backupApprovalEncode(credential.response.authenticatorData);
+    response.signature = backupApprovalEncode(credential.response.signature);
+    response.userHandle = credential.response.userHandle ? backupApprovalEncode(credential.response.userHandle) : null;
+  }
+  return backupApprovalRequest(operation + "-finish", {
+    ...values, ticket, credential: {
+      id: credential.id, rawId: backupApprovalEncode(credential.rawId), type: credential.type, response,
+    },
+  });
+}
+
+function showBackupCleanupReview({ids, hash, enrolled, can_enroll}) {
+  return new Promise(resolve => {
+    const dialog = dexFeatureDialog("Revisar limpeza do OneDrive");
+    const summary = document.createElement("p");
+    summary.textContent = `Lote ${hash.slice(0, 8)} · ${ids.length} snapshots antigos. A exclusão é irreversível. O snapshot mais recente, o ponto de restauração verificado e as ISOs ficam fora do lote.`;
+    const details = document.createElement("details");
+    const title = document.createElement("summary");
+    title.textContent = "Ver identificadores dos snapshots";
+    const list = document.createElement("pre");
+    list.textContent = ids.join("\n");
+    details.append(title, list);
+    dialog.append(summary, details);
+    dialog.addEventListener("close", resolve, {once: true});
+    const form = document.createElement("form");
+    const notice = document.createElement("p");
+    notice.setAttribute("role", "status");
+    form.append(notice);
+    const button = document.createElement("button");
+    button.type = "submit";
+    const label = document.createElement("label");
+    label.textContent = "Digite CONFIRMAR para autorizar a limpeza";
+    const input = document.createElement("input");
+    input.autocomplete = "off";
+    label.append(input);
+    form.append(label, button);
+    const render = () => {
+      label.hidden = !enrolled;
+      button.textContent = enrolled ? "Autorizar com chave de acesso" : "Cadastrar chave de acesso";
+      button.className = enrolled ? "danger-button" : "primary-button";
+      button.disabled = enrolled ? input.value !== "CONFIRMAR" : !can_enroll;
+    };
+    if (!enrolled) notice.textContent = can_enroll
+      ? "Cadastre a chave deste dispositivo. A aprovação é feita depois."
+      : "O cadastro inicial da chave ainda não foi liberado para este navegador.";
+    input.addEventListener("input", render);
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      if (button.disabled || (enrolled && input.value !== "CONFIRMAR")) return;
+      button.disabled = true;
+      input.disabled = true;
+      notice.textContent = "Confirme a solicitação da chave de acesso no dispositivo.";
+      try {
+        const result = await backupPasskey(enrolled ? "approve" : "enroll", hash);
+        if (enrolled) {
+          dialog.close();
+          toast(result.queued ? "Autorização registrada. Limpeza encaminhada para execução."
+            : "Autorização registrada. A limpeza ainda aguarda execução.", result.queued ? "success" : "warning");
+        } else {
+          enrolled = true;
+          notice.textContent = "Chave cadastrada. Confira o lote antes de aprovar.";
+        }
+      } catch (error) {
+        notice.textContent = error.name === "NotAllowedError" ? "Confirmação cancelada ou expirada." : error.message;
+      } finally {
+        input.disabled = false;
+        render();
+      }
+    });
+    render();
+    dialog.append(form);
+  });
+}
+
+async function reviewBackupCleanup() {
+  if (backupCleanupReviewBusy) return;
+  backupCleanupReviewBusy = true;
+  try {
+    await showBackupCleanupReview(await backupApprovalRequest("plan"));
+  } finally {
+    backupCleanupReviewBusy = false;
+  }
+}
+
 async function restoreBackupFlow() {
   const snapshotsResponse = await sendControl("backup", {operation:"snapshots"});
   const snapshots = controlOutput(snapshotsResponse)?.snapshots || [];
@@ -7387,6 +7826,7 @@ async function handleSettingsAction(action) {
   }
   if (action === "backup-run") return startBackgroundTask("/api/backup/run");
   if (action === "backup-restore") return restoreBackupFlow();
+  if (action === "backup-cleanup-review") return reviewBackupCleanup();
   if (action === "recovery-prepare") return sendControl("recovery", {operation:"prepare"});
   if (action === "recovery-repair") { if (!window.confirm("Executar reparo de pacotes, initramfs e GRUB sem formatar o PC?")) return; return sendControl("recovery", {operation:"repair"}, true); }
   if (action === "recovery-reapply") { if (!window.confirm("Reaplicar toda a receita SASOCQ sem apagar dados?")) return; return sendControl("recovery", {operation:"reapply"}, true); }
@@ -9455,6 +9895,11 @@ function isDigitalKeyboardEnter(event) {
 }
 
 function handlePromptKeydown(event) {
+  if (!event.defaultPrevented && !event.isComposing && !event.shiftKey && !event.ctrlKey
+      && !event.altKey && !event.metaKey && event.key === "Tab" && acceptComposerPrediction()) {
+    event.preventDefault();
+    return;
+  }
   if (event.defaultPrevented || event.key !== "Enter" || event.shiftKey || event.isComposing) return;
   if (isDigitalKeyboardEnter(event)) return;
   event.preventDefault();
@@ -9666,11 +10111,24 @@ function bindEvents() {
     state.composerViewportBaseline = Math.max(state.composerViewportBaseline || 0, window.innerHeight, height);
   });
   selectors.prompt.addEventListener("input", () => {
+    composerPrediction = null;
+    renderComposerPrediction();
     autoResizePrompt();
     persistComposerDraft();
     finishDeferredSystemUpdateReload();
   });
   selectors.prompt.addEventListener("keydown", handlePromptKeydown);
+  selectors.prompt.addEventListener("beforeinput", event => {
+    if (event.cancelable && !event.isComposing && event.inputType === "insertText" && event.data === " "
+        && window.matchMedia("(pointer: coarse)").matches && acceptComposerPrediction()) event.preventDefault();
+  });
+  el("accept-composer-prediction").addEventListener("click", acceptComposerPrediction);
+  const predictionOption = el("composer-predictions-select");
+  try { predictionOption.value = localStorage.getItem(COMPOSER_PREDICTIONS_KEY) === "off" ? "off" : "on"; } catch {}
+  predictionOption.addEventListener("change", () => {
+    try { localStorage.setItem(COMPOSER_PREDICTIONS_KEY, predictionOption.value); } catch {}
+    renderComposerPrediction();
+  });
   el("new-thread").addEventListener("click", newThread);
   el("project-new-thread").addEventListener("click", newThread);
   el("refresh-threads").addEventListener("click", loadThreads);
@@ -10241,8 +10699,10 @@ window.dexWorkbenchContext = () => ({
   thread: state.activeThreadId ? state.threadDetails.get(state.activeThreadId) || null : null,
   items: [...state.items.values()],
   running: Boolean(state.activeTurnId || state.turnSubmissionPending),
+  viewGeneration: state.conversationViewGeneration,
 });
 window.dexSetPrompt = value => {
+  if (!state.activeProject) return false;
   selectors.prompt.value = String(value || "").slice(0, 200000);
   selectors.prompt.dispatchEvent(new Event("input", {bubbles:true}));
   selectors.prompt.focus();
@@ -10464,8 +10924,15 @@ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',
 document.addEventListener("close", () => queueMicrotask(renderQuestionPopup), true);
 
 document.addEventListener("click", event => {
+  const audit = event.target.closest("[data-pc-root-audit]");
+  if (audit) return void runPCRootAudit(audit.dataset.pcRootAudit);
+  const files = event.target.closest("[data-pc-files]");
+  if (files) return void loadPCFileDetails(files.dataset.pcFiles);
+  if (event.target.closest("[data-pc-smart]")) return void loadPCSmart();
+  const liveTree = event.target.closest("[data-pc-tree-live]");
+  if (liveTree) return void openPCStorageTree(liveTree.dataset.pcTreeLive, true);
   const target = event.target.closest("[data-pc-tree]");
-  if (target) void openPCStorageTree(target.dataset.pcTree);
+  if (target) void openPCStorageTree(target.dataset.pcTree, pcTreeLive && !!target.closest(".pc-storage-tree") && target.dataset.pcTree !== "/");
 });
 document.addEventListener("keydown", event => {
   if ((event.key === "Enter" || event.key === " ") && event.target.matches("article[data-pc-tree]")) { event.preventDefault(); void openPCStorageTree(event.target.dataset.pcTree); }

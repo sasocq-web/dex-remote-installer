@@ -2871,3 +2871,19 @@ html { font-size: calc(100% * var(--dex-font-scale, 1)); }
 .pc-folder-band button:focus-visible { outline:2px solid white; outline-offset:-3px; }
 
 .pc-data-content > :is(.panel-empty,.inline-notice) { grid-column: 1 / -1; }
+
+@media (max-width: 900px) {
+  .recent-thread-card .request-last-report { display: none; }
+}
+
+.composer textarea.has-composer-prediction::placeholder {
+  color: var(--muted);
+  opacity: 1;
+  text-overflow: ellipsis;
+}
+.composer .composer-prediction-button {
+  font-size: 0.75rem;
+  white-space: nowrap;
+  flex: none;
+}
+.composer .composer-prediction-button[hidden] { display: none; }

@@ -1,4 +1,4 @@
-const CACHE = "dex-remote-v1.0.0-0-modern-workbench0151-execution-progress275-steam-remote-recovery284-secure-payment-card294-gnome-codex3-draft-recovery295-conversation-approval300-android-lifecycle301-quota-manual-reset302-queue-reorder304-dynamic-tool-collapse309-orientation-collapse312-queue-editor313-queue-collapse314-plain-messages315-conversation-load317-m365-catalog318-conversation-isolation319-secure-credential-vault329-automation-menu333-asset-coherent-da009f51fb74";
+const CACHE = "dex-remote-v1.0.0-0-modern-workbench0151-execution-progress275-steam-remote-recovery284-secure-payment-card294-gnome-codex3-draft-recovery295-conversation-approval300-android-lifecycle301-quota-manual-reset302-queue-reorder304-dynamic-tool-collapse309-orientation-collapse312-queue-editor313-queue-collapse314-plain-messages315-conversation-load317-m365-catalog318-conversation-isolation319-secure-credential-vault329-automation-menu333-asset-coherent-da009f51fb74-followups-mobile-20261123-contextual-followups-followups-popup-20261124-followups-toolbar-20261124-plan-result-20261124-backup-passkey-20261127-rdp-profile-credentials-20261129";
 const ASSETS = [
   "/sidebar-shortcuts.js?v=shortcuts346",
   "/sidebar-shortcuts.css?v=shortcuts346",
@@ -9,14 +9,14 @@ const ASSETS = [
   "/rich-ui-20261017/katex.min.css",
   "/",
   "/index.html",
-  "/styles.css?v=pc-overview-local-storage-tree-20261111-disk-progress-20261106-eta-visible-async-questions-v2-20261105-enhancements-polish-20261105-questions-20261105-orientation-collapse-20260909-312-queue-editor313-queue-collapse314-plain-messages315-secure-credential-vault329-automation-menu333-execution343-reading344-request-progress-20261113-gradient-substeps-desktop-buttons-20261114-portable",
+  "/styles.css?v=composer-predictions-20261206-portable",
   "/workbench.css?v=modern-workbench-20260830-4-workspace-v1-reading344",
-  "/app.js?v=pc-overview-local-home-list-project-overview-20261112-storage-tree-20261111-disk-progress-20261106-eta-visible-async-questions-v2-20261105-enhancements-polish-20261105-questions-20261105-credit-validity-20261105-hd-capacity-20261103-credential-input-stability-20261031-upload-conversation-20261024-canvas-auth321-gnome-codex3-secure-credential-vault329-gnome-codex3-device-admin335-gnome-codex3-rich-conversations-20261017-workspace-v1-menu341-overview342-gnome-codex3-execution343-activity346-follow1-gnome-codex3-recent-order-20261113-request-progress-20261113-gradient-tree-async-fast-substeps-portable",
+  "/app.js?v=ssd-dispatch-final-20261206-portable",
   "/sites.js?v=conversation-approval-persistence-20260906-300",
   "/automations.js?v=automation-menu333",
   "/release-status.json",
   "/operations.js?v=queue-reorder-20260908-304-queue-editor313-queue-collapse314-conversation-load317-home-list-20261112-recent-order-20261113",
-  "/workbench.js?v=modern-workbench-20260830-4-workspace-v1",
+  "/workbench.js?v=composer-scope-20261123",
   "/manifest.webmanifest",
   "/icons/codex-remoto-192.png",
   "/icons/codex-remoto-512.png",

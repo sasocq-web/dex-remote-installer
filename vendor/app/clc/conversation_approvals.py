@@ -211,10 +211,21 @@ class ConversationApprovalRules:
         # Host argv paths/unit names are not bare website destinations.
         # Explicit HTTP(S) destinations still obey site policy.
         admin_argv = _tool_approval_identity(params) == ("sasocq_system", "sasocq_host_exec")
+        # These two complete shell forms only create/write local temporary files.
+        # Keep checking explicit URLs and all other fields and shell commands.
+        local_command = None
+        if _tool_approval_identity(params) == ("sasocq_server", "server_exec"):
+            tool_params = params["_meta"].get("tool_params")
+            command = tool_params.get("command") if isinstance(tool_params, dict) else None
+            if isinstance(command, str) and re.fullmatch(
+                r"(?:mktemp -d |echo '[A-Za-z0-9+/=]+' \| base64 -d > )/tmp/[-A-Za-z0-9_./]+",
+                command,
+            ):
+                local_command = command
         domains = {
             domain
             for value in strings
-            for domain in domains_from_text(value, allow_plain=not admin_argv)
+            for domain in domains_from_text(value, allow_plain=not admin_argv and value != local_command)
         }
         if not domains:
             return ""
